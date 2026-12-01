@@ -1,0 +1,207 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include "ScalePresets.h"
+
+namespace sdtune
+{
+
+struct TargetResolveResult
+{
+    float   mIn        = 69.0f;
+    float   mTarget    = 69.0f;
+    float   mCorrected = 69.0f;
+    uint8_t tuneMode   = 0;     // 0: Thru, 1: Scale, 2: MIDI, 3: MIDI Chord
+};
+
+/**
+ * Modules 2 & 3: Target Pitch Resolver & Decoupled Vibrato/Trajectory Smoother
+ *
+ * - Calib conversion (immediate, no smoothing)
+ * - Priority rules:
+ *     1. To MIDI && !MIDI Chord && hasActiveMidi -> absolute last MIDI note
+ *     2. To MIDI && MIDI Chord  && hasActiveMidi -> snap m_in to nearest active MIDI pitch class
+ *     3. To Scale -> snap m_in to nearest allowed scale pitch class (all OFF = chromatic)
+ *     4. Thru -> m_target = m_in
+ * - First voiced sample after centralized 50 ms reset snaps m_core & m_track IIR states cleanly
+ * - 6.0 Hz 1st-order LPF vibrato extraction + TuneSpeed portamento + Nuance + Amount blend
+ */
+class TargetResolver
+{
+public:
+    static constexpr double kVibratoCutoffHz = 6.0;
+
+    void prepare(double sr) noexcept
+    {
+        sampleRate = (sr > 0.0) ? sr : 44100.0;
+        constexpr double kTwoPi = 6.28318530717958647692;
+        vibAlpha = std::exp(-kTwoPi * kVibratoCutoffHz / sampleRate);
+
+        lastCachedSpeed = -1.0;
+        cachedTuneAlpha = 0.0;
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        hasValidPitchState = false;
+        mCorePrev  = 69.0;
+        mTrackPrev = 69.0;
+        lastResult = { 69.0f, 69.0f, 69.0f, 0 };
+    }
+
+    static uint8_t resolveActiveMode(bool tuneScale, bool tuneMidi, bool tuneChord, bool hasMidiNote) noexcept
+    {
+        if (tuneMidi && hasMidiNote)
+            return tuneChord ? static_cast<uint8_t>(3) : static_cast<uint8_t>(2);
+        if (tuneScale)
+            return static_cast<uint8_t>(1);
+        return static_cast<uint8_t>(0);
+    }
+
+    static float hzToMidi(float hz, float calibHz) noexcept
+    {
+        const float safeHz    = std::max(1.0f, hz);
+        const float safeCalib = std::clamp(calibHz, 430.0f, 450.0f);
+        return 69.0f + 12.0f * std::log2(safeHz / safeCalib);
+    }
+
+    static float snapToPitchClassMask(float mIn, const std::array<bool, 12>& mask) noexcept
+    {
+        bool anyEnabled = false;
+        for (bool on : mask)
+        {
+            if (on)
+            {
+                anyEnabled = true;
+                break;
+            }
+        }
+        if (!anyEnabled)
+            return std::round(mIn); // Chromatic fallback when all 12 pitch classes are OFF
+
+        const int centerNote = static_cast<int>(std::round(mIn));
+        float bestNote = mIn;
+        float bestDist = 1.0e9f;
+
+        for (int n = centerNote - 12; n <= centerNote + 12; ++n)
+        {
+            const int pc = ((n % 12) + 12) % 12;
+            if (!mask[static_cast<size_t>(pc)])
+                continue;
+
+            const float dist = std::abs(static_cast<float>(n) - mIn);
+            if (dist < bestDist - 1.0e-6f)
+            {
+                bestDist = dist;
+                bestNote = static_cast<float>(n);
+            }
+        }
+        return bestNote;
+    }
+
+    TargetResolveResult processSample(float f0Hz,
+                                      bool voiced,
+                                      bool shouldResetPitchState,
+                                      float calibHz,
+                                      bool tuneScale,
+                                      bool tuneMidi,
+                                      bool tuneChord,
+                                      const std::array<bool, 12>& scaleMask,
+                                      const std::array<bool, 12>& midiChordMask,
+                                      bool hasMidiNote,
+                                      int latestMidiNote,
+                                      float tuneSpeedPct,
+                                      float nuancePct,
+                                      float amountPct) noexcept
+    {
+        if (shouldResetPitchState)
+            hasValidPitchState = false;
+
+        const uint8_t activeMode = resolveActiveMode(tuneScale, tuneMidi, tuneChord, hasMidiNote);
+
+        if (!voiced || f0Hz <= 0.0f)
+        {
+            // Hold last pitch values across brief unvoiced gaps
+            lastResult.tuneMode = activeMode;
+            return lastResult;
+        }
+
+        const float mIn = hzToMidi(f0Hz, calibHz);
+
+        float mTarget = mIn;
+        switch (activeMode)
+        {
+            case 2: // To MIDI (Monophonic last-note absolute pitch)
+                mTarget = static_cast<float>(latestMidiNote);
+                break;
+            case 3: // To MIDI + MIDI Chord (Pitch-class snap)
+                mTarget = snapToPitchClassMask(mIn, midiChordMask);
+                break;
+            case 1: // To Scale
+                mTarget = snapToPitchClassMask(mIn, scaleMask);
+                break;
+            default: // Thru
+                mTarget = mIn;
+                break;
+        }
+
+        if (!hasValidPitchState)
+        {
+            mCorePrev  = static_cast<double>(mIn);
+            mTrackPrev = static_cast<double>(mTarget);
+            hasValidPitchState = true;
+        }
+
+        // 1. 6.0 Hz LPF skeleton trajectory & vibrato separation
+        const double mCore = vibAlpha * mCorePrev + (1.0 - vibAlpha) * static_cast<double>(mIn);
+        mCorePrev = mCore;
+        const double deltaVib = static_cast<double>(mIn) - mCore;
+
+        // 2. TuneSpeed target tracking IIR
+        const double s = std::clamp(static_cast<double>(tuneSpeedPct) * 0.01, 0.0, 1.0);
+        double mTrack = static_cast<double>(mTarget);
+        if (s < 0.999)
+        {
+            if (std::abs(s - lastCachedSpeed) > 1.0e-7)
+            {
+                const double tauMs = 150.0 * std::pow(1.0 - s, 2.2);
+                cachedTuneAlpha = std::exp(-1.0 / (tauMs * 0.001 * sampleRate));
+                lastCachedSpeed = s;
+            }
+            mTrack = cachedTuneAlpha * mTrackPrev + (1.0 - cachedTuneAlpha) * static_cast<double>(mTarget);
+        }
+        mTrackPrev = mTrack;
+
+        // 3. Nuance vibrato re-injection & Amount blend
+        const double nuanceRatio = std::clamp(static_cast<double>(nuancePct) * 0.01, 0.0, 1.0);
+        const double amountRatio = std::clamp(static_cast<double>(amountPct) * 0.01, 0.0, 1.0);
+        const double mSmoothed   = mTrack + (1.0 - nuanceRatio) * deltaVib;
+        const double mCorrected  = static_cast<double>(mIn) + amountRatio * (mSmoothed - static_cast<double>(mIn));
+
+        lastResult.mIn        = mIn;
+        lastResult.mTarget    = mTarget;
+        lastResult.mCorrected = static_cast<float>(mCorrected);
+        lastResult.tuneMode   = activeMode;
+        return lastResult;
+    }
+
+    bool getHasValidPitchState() const noexcept { return hasValidPitchState; }
+
+private:
+    double sampleRate      = 48000.0;
+    double vibAlpha        = 0.9992;
+    double lastCachedSpeed = -1.0;
+    double cachedTuneAlpha = 0.0;
+
+    bool   hasValidPitchState = false;
+    double mCorePrev          = 69.0;
+    double mTrackPrev         = 69.0;
+
+    TargetResolveResult lastResult {};
+};
+
+} // namespace sdtune
