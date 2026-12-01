@@ -21,16 +21,25 @@ inline juce::String formatMidiNoteName(int midiNote)
 }
 
 /**
- * Top-Right Pitch Visualizer (Y2K high-contrast opaque vector style):
- *  - Left strip:  Auto-scrolling mini piano keyboard highlighting allowed scale pitch classes
- *  - Center area: 160-point lock-free Pitch Trajectory Scope (1.28 s)
- *                 Thin input curve vs 2.5 px bold corrected curve
- *  - Right meter: Vertical Detune Meter (-50c .. +50c, + = sharp/upward, - = flat/downward)
+ * Piano-roll pitch visualizer (layout spec, base window 960x600):
+ *  - Left strip: 52 px mini piano keyboard (base size)
+ *  - Center: 684 px pitch scope, 14 semitone lanes by default (24.7 px/lane = 1 px per
+ *    4 cents), 24 semitone wide range on request. Sub-pixel input (1.25 px) and
+ *    corrected (2.5 px) trajectories, unvoiced gap breaks, smooth 1st-order auto-follow.
+ *  - Right meter: 48 px vertical detune meter (-50c .. +50c).
+ *  - The static background (keyboard, lane bands, grid, 0-cent dotted lines) is
+ *    prerendered into opaque RGB images once and blitted with drawImageAt; it is
+ *    rebuilt only on resize, theme change, scale-mask change or range change.
+ *    The lane pattern repeats every 12 semitones, so one cached octave tile covers
+ *    any view position by integer-pixel tiling. No parallax, shadows, blur,
+ *    real-time gradients or multi-layer alpha.
  */
 class PitchVisualizer : public juce::Component
 {
 public:
     static constexpr int kScopePoints = 160;
+    static constexpr int kDefaultSpanSemitones = 14;
+    static constexpr int kWideSpanSemitones = 24;
 
     PitchVisualizer(SDTuneAudioProcessor& proc, RetroLookAndFeel& laf)
         : processor(proc), lookAndFeel(laf)
@@ -44,6 +53,18 @@ public:
         scaleMask = mask;
         repaint();
     }
+
+    void setSpanSemitones(int span) noexcept
+    {
+        const int clamped = (span >= 20) ? kWideSpanSemitones : kDefaultSpanSemitones;
+        if (clamped != spanSemitones)
+        {
+            spanSemitones = clamped;
+            repaint();
+        }
+    }
+
+    int getSpanSemitones() const noexcept { return spanSemitones; }
 
     bool pushNewAudioData()
     {
@@ -87,28 +108,94 @@ public:
         if (bounds.getWidth() < 40.0f || bounds.getHeight() < 20.0f)
             return;
 
-        const float scale = std::clamp(bounds.getHeight() / 144.0f, 0.75f, 2.5f);
+        ensureBackgroundCache();
+        if (! laneTile.isValid() || ! detuneImage.isValid())
+            return;
 
-        const float pianoW  = 38.0f * scale;
-        const float detuneW = 58.0f * scale;
+        const float s = uiScale();
+        const float pianoW  = 52.0f * s;
+        const float detuneW = 48.0f * s;
         const float scopeW  = std::max(40.0f, bounds.getWidth() - pianoW - detuneW);
+        const float scopeX  = pianoW;
+        const float detuneX = bounds.getWidth() - detuneW;
+        const float heightF = bounds.getHeight();
 
-        const auto pianoArea  = juce::Rectangle<float>(bounds.getX(), bounds.getY(), pianoW, bounds.getHeight()).reduced(4.0f * scale, 4.0f * scale);
-        const auto scopeArea  = juce::Rectangle<float>(bounds.getX() + pianoW, bounds.getY(), scopeW, bounds.getHeight()).reduced(6.0f * scale, 4.0f * scale);
-        const auto detuneArea = juce::Rectangle<float>(bounds.getRight() - detuneW, bounds.getY(), detuneW, bounds.getHeight()).reduced(5.0f * scale, 4.0f * scale);
+        const float minMidi = viewCenterMidi - static_cast<float>(spanSemitones) * 0.5f;
+        const float maxMidi = viewCenterMidi + spanSemitones * 0.5f;
 
-        // Crisp vertical dividers
+        // 1. Static background: one cached octave tile, stacked by integer pixels.
+        //    The tile covers midi [12k, 12k+12); its top edge is midi 12k+12.
+        const int octaveBase = 12 * static_cast<int>(std::floor(minMidi / 12.0f));
+        const float tileTopY = midiToYPos(static_cast<float>(octaveBase + 12));
+        int yStart = juce::roundToInt(tileTopY);
+        while (yStart > 0)
+            yStart -= tileHeightPx;
+        for (int y = yStart; y < static_cast<int>(heightF); y += tileHeightPx)
+            g.drawImageAt(laneTile, 0, y);
+
+        // 2. Static detune meter background
+        g.drawImageAt(detuneImage, juce::roundToInt(detuneX), 0);
+
+        // 3. Divider between scope and detune meter (piano/scope divider is in the tile)
         g.setColour(pal.textMain);
-        g.fillRect(bounds.getX() + pianoW - 0.75f, bounds.getY(), 1.5f, bounds.getHeight());
-        g.fillRect(bounds.getRight() - detuneW - 0.75f, bounds.getY(), 1.5f, bounds.getHeight());
+        g.fillRect(detuneX - 0.75f, 0.0f, 1.5f, heightF);
 
-        constexpr float kHalfSpanSemitones = 6.0f; // 12 semitones (1 octave) visible
-        const float minMidi = viewCenterMidi - kHalfSpanSemitones;
-        const float maxMidi = viewCenterMidi + kHalfSpanSemitones;
+        // 4. C-note labels on the mini piano + active target row highlight
+        const int noteLo = static_cast<int>(std::floor(minMidi));
+        const int noteHi = static_cast<int>(std::ceil(maxMidi));
+        const int activeTarget = (latestPacket.voiced != 0)
+            ? static_cast<int>(std::round(latestPacket.pitchTargetMidi))
+            : -1;
 
-        paintMiniPiano(g, pianoArea, minMidi, maxMidi, pal, scale);
-        paintPitchScope(g, scopeArea, minMidi, maxMidi, pal, scale);
-        paintDetuneMeter(g, detuneArea, pal, scale);
+        if (activeTarget >= noteLo && activeTarget <= noteHi)
+        {
+            const float yTgt = midiToYPos(static_cast<float>(activeTarget));
+            g.setColour(pal.mainAccent);
+            g.fillRect(1.0f, yTgt - laneHeightQ * 0.5f, pianoW - 2.0f, laneHeightQ);
+
+            // Highlight frame at the right end of the target lane
+            const float frameW = 48.0f * s;
+            g.drawRect(scopeX + scopeW - frameW, yTgt - laneHeightQ * 0.5f,
+                       frameW, laneHeightQ, juce::jmax(1.5f, 2.0f * s));
+        }
+
+        for (int note = noteLo; note <= noteHi; ++note)
+        {
+            const int pc = ((note % 12) + 12) % 12;
+            if (pc != 0)
+                continue;
+
+            const float y = midiToYPos(static_cast<float>(note));
+            g.setColour((note == activeTarget) ? pal.textInverted : pal.textMain);
+            g.setFont(lookAndFeel.getMediumFontOptions(12.0f));
+            g.drawText(formatMidiNoteName(note),
+                       juce::Rectangle<float>(2.0f * s, y - laneHeightQ * 0.5f,
+                                              pianoW - 10.0f * s, laneHeightQ),
+                       juce::Justification::centredLeft, false);
+        }
+
+        // 5. Pitch trajectories (sub-pixel, unvoiced gaps break the lines)
+        paintTrajectories(g, juce::Rectangle<float>(scopeX, 0.0f, scopeW, heightF),
+                          minMidi, maxMidi, pal, s);
+
+        // 6. Right-end current lock markers: hollow circle = input, filled = corrected (7 px)
+        if (latestPacket.voiced != 0)
+        {
+            const float xEnd = scopeX + scopeW;
+            const float dotR = 3.5f * s;
+
+            const float yInEnd = midiToYPos(latestPacket.pitchInMidi);
+            g.setColour(pal.textMain);
+            g.drawEllipse(xEnd - dotR, yInEnd - dotR, dotR * 2.0f, dotR * 2.0f,
+                          juce::jmax(1.2f, 1.5f * s));
+
+            const float yCorrEnd = midiToYPos(latestPacket.pitchCorrected);
+            g.setColour(pal.mainAccent);
+            g.fillEllipse(xEnd - dotR, yCorrEnd - dotR, dotR * 2.0f, dotR * 2.0f);
+        }
+
+        // 7. Detune meter: dynamic fill bar + numeric readout
+        paintDetuneDynamic(g, detuneX, pal, s);
     }
 
 private:
@@ -117,154 +204,251 @@ private:
         return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
     }
 
-    static float midiToYPos(float midi, float minMidi, float maxMidi, const juce::Rectangle<float>& plotRect) noexcept
+    // Base canvas is 784x346 px (960x600 window); scale s = min(W/784, H/346).
+    float uiScale() const noexcept
     {
-        const float norm = (midi - minMidi) / std::max(1.0f, maxMidi - minMidi);
-        return plotRect.getBottom() - norm * plotRect.getHeight();
+        return std::min(static_cast<float>(getWidth()) / 784.0f,
+                        static_cast<float>(getHeight()) / 346.0f);
     }
 
-    void paintMiniPiano(juce::Graphics& g, const juce::Rectangle<float>& area,
-                        float minMidi, float maxMidi, const ColorPalette& pal, float scale) const
+    float midiToYPos(float midi) const noexcept
     {
-        const int noteLo = static_cast<int>(std::floor(minMidi));
-        const int noteHi = static_cast<int>(std::ceil(maxMidi));
+        const float minMidi = viewCenterMidi - static_cast<float>(spanSemitones) * 0.5f;
+        return static_cast<float>(getHeight()) - (midi - minMidi) * laneHeightQ;
+    }
 
+    struct DetuneGeometry
+    {
+        float barX = 0.0f, barW = 0.0f;
+        float centerY = 0.0f, halfBarH = 0.0f;
+        juce::Rectangle<float> meterBox;
+        juce::Rectangle<float> readoutRect;
+    };
+
+    // Detune column geometry in detune-local coordinates (detune width 48 px base).
+    DetuneGeometry getDetuneGeometry(float detuneW, float heightF, float s) const noexcept
+    {
+        DetuneGeometry geo;
+        const float readoutH = 14.0f * s;
+        const float bottomPad = 3.0f * s;
+        geo.meterBox = juce::Rectangle<float>(0.0f, 20.0f * s, detuneW,
+                                              heightF - 20.0f * s - readoutH - bottomPad);
+        geo.barW = 14.0f * s;
+        geo.barX = 22.0f * s;
+        geo.centerY = geo.meterBox.getCentreY();
+        geo.halfBarH = geo.meterBox.getHeight() * 0.5f;
+        geo.readoutRect = juce::Rectangle<float>(0.0f, heightF - readoutH - bottomPad,
+                                                 detuneW, readoutH);
+        return geo;
+    }
+
+    static bool paletteEquals(const ColorPalette& a, const ColorPalette& b) noexcept
+    {
+        return a.baseBg == b.baseBg && a.sidebarBg == b.sidebarBg
+            && a.mainAccent == b.mainAccent && a.subDecor == b.subDecor
+            && a.textMain == b.textMain && a.textInverted == b.textInverted
+            && a.headerBandBg == b.headerBandBg && a.borderLine == b.borderLine;
+    }
+
+    void ensureBackgroundCache()
+    {
+        const float s = uiScale();
+        const float pianoW  = 52.0f * s;
+        const float detuneW = 48.0f * s;
+        const float scopeW  = std::max(40.0f, static_cast<float>(getWidth()) - pianoW - detuneW);
+        const int heightI   = getHeight();
+        const int tileW     = juce::roundToInt(pianoW + scopeW);
+        const int tileH     = juce::roundToInt(12.0f * static_cast<float>(heightI)
+                                               / static_cast<float>(spanSemitones));
+        const int detuneWI  = juce::roundToInt(detuneW);
+        const auto& pal     = lookAndFeel.getCurrentPalette();
+
+        if (tileW < 8 || tileH < 8 || detuneWI < 8 || heightI < 20)
+        {
+            laneTile = {};
+            detuneImage = {};
+            return;
+        }
+
+        if (laneTile.isValid() && detuneImage.isValid()
+            && cacheTileW == tileW && cacheTileH == tileH
+            && cacheDetuneW == detuneWI && cacheHeight == heightI
+            && cacheSpan == spanSemitones && cacheScaleMask == scaleMask
+            && paletteEquals(cachePalette, pal))
+        {
+            return;
+        }
+
+        tileHeightPx = tileH;
+        laneHeightQ = static_cast<float>(tileH) / 12.0f;
+        cacheTileW = tileW;
+        cacheTileH = tileH;
+        cacheDetuneW = detuneWI;
+        cacheHeight = heightI;
+        cacheSpan = spanSemitones;
+        cacheScaleMask = scaleMask;
+        cachePalette = pal;
+
+        rebuildBackgroundCache(pianoW, scopeW, detuneW, s);
+    }
+
+    // Renders the octave tile and the detune static image. The tile covers midi
+    // [12k, 12k+12) for any k; row i (top) is pitch class 11-i. Lane fills span
+    // [i+0.5, i+1.5) * laneHeightQ, boundary lines sit at (i+0.5) * laneHeightQ,
+    // 0-cent dotted lines at j * laneHeightQ. All colours are pre-blended to opaque.
+    void rebuildBackgroundCache(float pianoW, float scopeW, float detuneW, float s)
+    {
+        const auto& pal = cachePalette;
+        const float laneHq = laneHeightQ;
+        const int tileW = cacheTileW;
+        const int tileH = cacheTileH;
+
+        laneTile = juce::Image(juce::Image::RGB, tileW, tileH, true);
+        {
+            juce::Graphics g(laneTile);
+            g.fillAll(pal.baseBg);
+
+            const juce::Colour blackLaneFill = pal.baseBg.overlaidWith(pal.borderLine.withAlpha(0.12f));
+            const juce::Colour scaleLaneFill = pal.baseBg.overlaidWith(pal.mainAccent.withAlpha(0.06f));
+
+            // i = -1 covers the bottom half of the C lane above the tile (local
+            // [0, 0.5) * laneHq); without it the top strip of the visible area
+            // would miss that lane's guide fill.
+            for (int i = -1; i < 12; ++i)
+            {
+                const int pc = (11 - i + 12) % 12;
+                const bool black = isBlackKeyPitchClass(pc);
+                const bool allowed = cacheScaleMask[static_cast<size_t>(pc)];
+                const float yTop = std::max(0.0f, (static_cast<float>(i) + 0.5f) * laneHq);
+                const float yBot = std::min(static_cast<float>(tileH),
+                                            (static_cast<float>(i) + 1.5f) * laneHq);
+                if (yBot <= yTop)
+                    continue;
+
+                // Mini piano column
+                if (black)
+                {
+                    const float bkW = pianoW * 0.60f;
+                    g.setColour(pal.textMain);
+                    g.fillRect(0.0f, yTop, bkW, yBot - yTop);
+                    g.setColour(pal.baseBg);
+                    g.fillRect(bkW, yTop, pianoW - bkW, yBot - yTop);
+                }
+                else
+                {
+                    g.setColour(pal.baseBg);
+                    g.fillRect(0.0f, yTop, pianoW, yBot - yTop);
+                }
+
+                if (allowed)
+                {
+                    g.setColour(pal.subDecor);
+                    g.fillRect(pianoW - 8.0f * s, yTop + 0.5f, 8.0f * s,
+                               std::max(1.0f, (yBot - yTop) - 1.0f));
+                }
+
+                // Scope column: black-key lane shading / allowed-scale guide band
+                if (black)
+                {
+                    g.setColour(blackLaneFill);
+                    g.fillRect(pianoW, yTop, static_cast<float>(tileW) - pianoW, yBot - yTop);
+                }
+                else if (allowed)
+                {
+                    g.setColour(scaleLaneFill);
+                    g.fillRect(pianoW, yTop, static_cast<float>(tileW) - pianoW, yBot - yTop);
+                }
+            }
+
+            // Semitone boundary lines: B-C (i=0) and E-F (i=7) are 1.5 px solid,
+            // the rest are 1 px. They span piano + scope so both stay aligned.
+            for (int i = 0; i < 12; ++i)
+            {
+                const float y = (static_cast<float>(i) + 0.5f) * laneHq;
+                if (i == 0 || i == 7)
+                {
+                    g.setColour(pal.textMain);
+                    g.fillRect(0.0f, std::round(y) - 0.75f, static_cast<float>(tileW), 1.5f);
+                }
+                else
+                {
+                    g.setColour(pal.borderLine);
+                    g.drawHorizontalLine(static_cast<int>(std::round(y)), 0.0f,
+                                         static_cast<float>(tileW));
+                }
+            }
+
+            // Exact 0-cent center lines (dotted), one per lane, scope column only
+            const float dashPattern[2] = { 2.0f, 3.0f };
+            g.setColour(pal.subDecor);
+            for (int j = 0; j <= 12; ++j)
+            {
+                const float y = static_cast<float>(j) * laneHq;
+                g.drawDashedLine(juce::Line<float>(pianoW, y, static_cast<float>(tileW), y),
+                                 dashPattern, 2);
+            }
+
+            // Piano/scope divider
+            g.setColour(pal.textMain);
+            g.fillRect(pianoW - 0.75f, 0.0f, 1.5f, static_cast<float>(tileH));
+        }
+
+        detuneImage = juce::Image(juce::Image::RGB, cacheDetuneW, cacheHeight, true);
+        {
+            juce::Graphics g(detuneImage);
+            const float heightF = static_cast<float>(cacheHeight);
+            g.fillAll(pal.baseBg);
+
+            // Header pill "DET"
+            const float badgeH = 16.0f * s;
+            const auto badgeRect = juce::Rectangle<float>(0.0f, 0.0f, detuneW, badgeH);
+            g.setColour(pal.headerBandBg);
+            g.fillRoundedRectangle(badgeRect, badgeH * 0.5f);
+            g.setColour(pal.textInverted);
+            g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
+            g.drawFittedText("DET", badgeRect.toNearestInt(), juce::Justification::centred, 1, 0.88f);
+
+            const auto geo = getDetuneGeometry(detuneW, heightF, s);
+
+            // Track background + outline
+            g.setColour(pal.subDecor);
+            g.fillRect(geo.barX, geo.meterBox.getY(), geo.barW, geo.meterBox.getHeight());
+            g.setColour(pal.borderLine);
+            g.drawRect(geo.barX, geo.meterBox.getY(), geo.barW, geo.meterBox.getHeight(), 1.0f);
+
+            // Side scale labels (+50 / 0 / -50)
+            g.setColour(pal.textMain);
+            g.setFont(lookAndFeel.getMediumFontOptions(11.5f));
+            const float labelW = 20.0f * s;
+            g.drawText("+50", juce::Rectangle<float>(0.0f, geo.meterBox.getY() - 3.0f * s,
+                                                     labelW, 10.0f * s),
+                       juce::Justification::centredRight, false);
+            g.drawText("0", juce::Rectangle<float>(0.0f, geo.centerY - 5.0f * s,
+                                                   labelW, 10.0f * s),
+                       juce::Justification::centredRight, false);
+            g.drawText("-50", juce::Rectangle<float>(0.0f, geo.meterBox.getBottom() - 7.0f * s,
+                                                     labelW, 10.0f * s),
+                       juce::Justification::centredRight, false);
+
+            // Bold 0-cent divider line
+            g.setColour(pal.textMain);
+            g.fillRect(geo.barX - 2.0f * s, geo.centerY - 0.75f,
+                       geo.barW + 4.0f * s, 1.5f);
+        }
+    }
+
+    void paintTrajectories(juce::Graphics& g, const juce::Rectangle<float>& area,
+                           float minMidi, float maxMidi, const ColorPalette& pal, float s)
+    {
         juce::Graphics::ScopedSaveState clip(g);
         g.reduceClipRegion(area.toNearestInt());
 
-        const int activeTarget = (latestPacket.voiced != 0)
-            ? static_cast<int>(std::round(latestPacket.pitchTargetMidi))
-            : -1;
-
-        for (int note = noteLo; note <= noteHi; ++note)
-        {
-            const float yTop = midiToYPos(static_cast<float>(note) + 0.5f, minMidi, maxMidi, area);
-            const float yBot = midiToYPos(static_cast<float>(note) - 0.5f, minMidi, maxMidi, area);
-            const auto rowRect = juce::Rectangle<float>(area.getX(), yTop, area.getWidth(), yBot - yTop);
-
-            const int pc = ((note % 12) + 12) % 12;
-            const bool black = isBlackKeyPitchClass(pc);
-            const bool allowed = scaleMask[static_cast<size_t>(pc)];
-
-            g.setColour(black ? pal.textMain : pal.baseBg);
-            if (black)
-            {
-                // Black key: left 60% dark, right 40% light (piano silhouette)
-                const float bkW = rowRect.getWidth() * 0.60f;
-                g.fillRect(rowRect.getX(), rowRect.getY(), bkW, rowRect.getHeight());
-                g.setColour(pal.baseBg);
-                g.fillRect(rowRect.getX() + bkW, rowRect.getY(), rowRect.getWidth() - bkW, rowRect.getHeight());
-            }
-            else
-            {
-                g.fillRect(rowRect);
-            }
-
-            if (allowed)
-            {
-                g.setColour(pal.subDecor);
-                g.fillRect(rowRect.getRight() - 8.0f * scale, rowRect.getY() + 0.5f, 8.0f * scale, std::max(1.0f, rowRect.getHeight() - 1.0f));
-            }
-
-            if (note == activeTarget)
-            {
-                g.setColour(pal.mainAccent);
-                g.fillRect(rowRect.getX() + 1.0f, rowRect.getY() + 0.5f, rowRect.getWidth() - 2.0f, std::max(2.0f, rowRect.getHeight() - 1.0f));
-            }
-
-            g.setColour(pal.borderLine);
-            g.drawHorizontalLine(static_cast<int>(yBot), area.getX(), area.getRight());
-
-            if (pc == 0) // Mark C notes cleanly
-            {
-                g.setColour((note == activeTarget) ? pal.textInverted : pal.textMain);
-                g.setFont(lookAndFeel.getNumericFontOptions(7.5f * scale));
-                g.drawText(formatMidiNoteName(note),
-                           juce::Rectangle<float>(area.getX() + 2.0f, yTop - 1.0f, area.getWidth() - 10.0f * scale, rowRect.getHeight() + 2.0f),
-                           juce::Justification::centredLeft, false);
-            }
-        }
-    }
-
-    void paintPitchScope(juce::Graphics& g, const juce::Rectangle<float>& area,
-                         float minMidi, float maxMidi, const ColorPalette& pal, float scale)
-    {
-        // Header badge + micro-spec label
-        const float badgeH = 14.0f * scale;
-        const float badgeW = juce::jmin(156.0f * scale, area.getWidth());
-        const auto badgeRect = juce::Rectangle<float>(area.getX(), area.getY(), badgeW, badgeH);
-        g.setColour(pal.mainAccent);
-        g.fillRoundedRectangle(badgeRect, badgeH * 0.5f);
-
-        g.setColour(pal.textInverted);
-        g.setFont(lookAndFeel.getHeavyFontOptions(8.8f * scale));
-        g.drawFittedText("PITCH SCOPE (1.28s)", badgeRect.reduced(5.0f * scale, 0.0f).toNearestInt(),
-                         juce::Justification::centred, 1, 0.80f);
-
-        if (area.getWidth() > 210.0f * scale)
-        {
-            g.setColour(pal.textMain);
-            g.setFont(lookAndFeel.getNumericFontOptions(8.2f * scale));
-            g.drawText("YIN 2ms // EPOCH OLA",
-                       juce::Rectangle<float>(badgeRect.getRight() + 4.0f * scale, area.getY(),
-                                              area.getRight() - badgeRect.getRight() - 4.0f * scale, badgeH),
-                       juce::Justification::centredRight, false);
-        }
-
-        const auto plotArea = area.withTrimmedTop(16.0f * scale);
-        if (plotArea.getWidth() <= 8.0f || plotArea.getHeight() <= 8.0f)
-            return;
-
-        juce::Graphics::ScopedSaveState clip(g);
-        g.reduceClipRegion(plotArea.toNearestInt());
-
-        const int noteLo = static_cast<int>(std::floor(minMidi));
-        const int noteHi = static_cast<int>(std::ceil(maxMidi));
-
-        // Lane background fills (black key / scale note shading)
-        for (int n = noteLo; n <= noteHi; ++n)
-        {
-            const float yTop = midiToYPos(static_cast<float>(n) + 0.5f, minMidi, maxMidi, plotArea);
-            const float yBot = midiToYPos(static_cast<float>(n) - 0.5f, minMidi, maxMidi, plotArea);
-            const int pc = ((n % 12) + 12) % 12;
-
-            if (isBlackKeyPitchClass(pc))
-            {
-                g.setColour(pal.borderLine.withAlpha(0.12f));
-                g.fillRect(plotArea.getX(), yTop, plotArea.getWidth(), yBot - yTop);
-            }
-            else if (scaleMask[static_cast<size_t>(pc)])
-            {
-                g.setColour(pal.mainAccent.withAlpha(0.06f));
-                g.fillRect(plotArea.getX(), yTop, plotArea.getWidth(), yBot - yTop);
-            }
-        }
-
-        // Semitone & octave grid lines
-        for (int n = noteLo; n <= noteHi; ++n)
-        {
-            const float y = midiToYPos(static_cast<float>(n), minMidi, maxMidi, plotArea);
-            const int pc = ((n % 12) + 12) % 12;
-            const bool isOctaveC = (pc == 0);
-            const bool inScale = scaleMask[static_cast<size_t>(pc)];
-
-            if (isOctaveC)
-                g.setColour(pal.textMain);
-            else if (inScale)
-                g.setColour(pal.subDecor);
-            else
-                g.setColour(pal.borderLine);
-
-            g.drawHorizontalLine(static_cast<int>(y), plotArea.getX(), plotArea.getRight());
-        }
-
-        // Rebuild trajectories into member Path buffers
         inputPath.clear();
         targetPath.clear();
         correctedPath.clear();
 
         bool prevVoiced = false;
-        const float stepX = plotArea.getWidth() / static_cast<float>(kScopePoints - 1);
+        const float stepX = area.getWidth() / static_cast<float>(kScopePoints - 1);
 
         for (int i = 0; i < kScopePoints; ++i)
         {
@@ -276,10 +460,10 @@ private:
                 continue;
             }
 
-            const float x = plotArea.getX() + static_cast<float>(i) * stepX;
-            const float yIn   = midiToYPos(pkt.pitchInMidi,     minMidi, maxMidi, plotArea);
-            const float yTgt  = midiToYPos(pkt.pitchTargetMidi, minMidi, maxMidi, plotArea);
-            const float yCorr = midiToYPos(pkt.pitchCorrected,  minMidi, maxMidi, plotArea);
+            const float x = area.getX() + static_cast<float>(i) * stepX;
+            const float yIn   = midiToYPos(pkt.pitchInMidi);
+            const float yTgt  = midiToYPos(pkt.pitchTargetMidi);
+            const float yCorr = midiToYPos(pkt.pitchCorrected);
 
             if (!prevVoiced)
             {
@@ -297,95 +481,54 @@ private:
         }
 
         g.setColour(pal.subDecor);
-        g.strokePath(targetPath, juce::PathStrokeType(1.1f * scale));
+        g.strokePath(targetPath, juce::PathStrokeType(1.1f * s));
 
         g.setColour(pal.textMain);
-        g.strokePath(inputPath, juce::PathStrokeType(1.25f * scale));
+        g.strokePath(inputPath, juce::PathStrokeType(1.25f * s));
 
         g.setColour(pal.mainAccent);
-        g.strokePath(correctedPath, juce::PathStrokeType(2.5f * scale, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-        if (latestPacket.voiced != 0)
-        {
-            const float xEnd = plotArea.getRight();
-            const float dotR = 3.5f * scale;
-
-            const float yInEnd = midiToYPos(latestPacket.pitchInMidi, minMidi, maxMidi, plotArea);
-            g.setColour(pal.textMain);
-            g.fillEllipse(xEnd - dotR, yInEnd - dotR, dotR * 2.0f, dotR * 2.0f);
-
-            const float yCorrEnd = midiToYPos(latestPacket.pitchCorrected, minMidi, maxMidi, plotArea);
-            g.setColour(pal.mainAccent);
-            g.fillEllipse(xEnd - dotR, yCorrEnd - dotR, dotR * 2.0f, dotR * 2.0f);
-        }
+        g.strokePath(correctedPath, juce::PathStrokeType(2.5f * s, juce::PathStrokeType::curved,
+                                                         juce::PathStrokeType::rounded));
+        juce::ignoreUnused(minMidi, maxMidi);
     }
 
-    void paintDetuneMeter(juce::Graphics& g, const juce::Rectangle<float>& area, const ColorPalette& pal, float scale) const
+    void paintDetuneDynamic(juce::Graphics& g, float detuneX, const ColorPalette& pal, float s)
     {
-        // Top header pill
-        const float badgeH = 16.0f * scale;
-        const auto badgeRect = juce::Rectangle<float>(area.getX(), area.getY(), area.getWidth(), badgeH);
-        g.setColour(pal.headerBandBg);
-        g.fillRoundedRectangle(badgeRect, badgeH * 0.5f);
-
-        g.setColour(pal.textInverted);
-        g.setFont(lookAndFeel.getHeavyFontOptions(8.2f * scale));
-        g.drawFittedText("DETUNE", badgeRect.toNearestInt(), juce::Justification::centred, 1);
-
-        const float readoutH = 14.0f * scale;
-        const float bottomPad = 3.0f * scale;
-        const auto meterBox = area.withTrimmedTop(20.0f * scale).withTrimmedBottom(readoutH + bottomPad);
-        const float barW = 14.0f * scale;
-        const float barX = meterBox.getCentreX() - barW * 0.5f;
-        const float centerY = meterBox.getCentreY();
-        const float halfBarH = meterBox.getHeight() * 0.5f;
-
-        // Track background & 0c centerline
-        g.setColour(pal.subDecor);
-        g.fillRect(barX, meterBox.getY(), barW, meterBox.getHeight());
-        g.setColour(pal.borderLine);
-        g.drawRect(barX, meterBox.getY(), barW, meterBox.getHeight(), 1.0f);
-
-        // Side scale labels (+50 / 0 / -50)
-        g.setColour(pal.textMain);
-        g.setFont(lookAndFeel.getNumericFontOptions(7.5f * scale));
-        g.drawText("+50", juce::Rectangle<float>(area.getX(), meterBox.getY() - 3.0f * scale, barX - area.getX() - 2.0f * scale, 10.0f * scale),
-                   juce::Justification::centredRight, false);
-        g.drawText("0", juce::Rectangle<float>(area.getX(), centerY - 5.0f * scale, barX - area.getX() - 2.0f * scale, 10.0f * scale),
-                   juce::Justification::centredRight, false);
-        g.drawText("-50", juce::Rectangle<float>(area.getX(), meterBox.getBottom() - 7.0f * scale, barX - area.getX() - 2.0f * scale, 10.0f * scale),
-                   juce::Justification::centredRight, false);
+        const float detuneW = 48.0f * s;
+        const float heightF = static_cast<float>(getHeight());
+        const auto geo = getDetuneGeometry(detuneW, heightF, s);
 
         if (latestPacket.voiced != 0)
         {
-            // POSITIVE = sharp -> UPWARD from center; NEGATIVE = flat -> DOWNWARD from center (spec 4.2)
+            // POSITIVE = sharp -> UPWARD from center; NEGATIVE = flat -> DOWNWARD
             const float cents = juce::jlimit(-50.0f, 50.0f, latestPacket.detuneCents);
             const float frac  = cents / 50.0f;
-            const float magH  = std::abs(frac) * halfBarH;
+            const float magH  = std::abs(frac) * geo.halfBarH;
 
             if (cents >= 0.0f)
             {
                 g.setColour(pal.mainAccent);
-                g.fillRect(barX + 1.0f, centerY - magH, barW - 2.0f, std::max(1.5f, magH));
+                g.fillRect(detuneX + geo.barX + 1.0f, geo.centerY - magH,
+                           geo.barW - 2.0f, std::max(1.5f, magH));
             }
             else
             {
                 g.setColour(pal.headerBandBg);
-                g.fillRect(barX + 1.0f, centerY, barW - 2.0f, std::max(1.5f, magH));
+                g.fillRect(detuneX + geo.barX + 1.0f, geo.centerY,
+                           geo.barW - 2.0f, std::max(1.5f, magH));
             }
         }
 
-        // Bold 0 cent divider line
-        g.setColour(pal.textMain);
-        g.fillRect(barX - 2.0f, centerY - 0.75f, barW + 4.0f, 1.5f);
-
-        // Numeric cent readout below bar
+        // Numeric cent readout below the bar
         const juce::String centStr = (latestPacket.voiced != 0)
-            ? ((latestPacket.detuneCents >= 0.0f ? "+" : "") + juce::String(juce::roundToInt(latestPacket.detuneCents)) + "c")
+            ? ((latestPacket.detuneCents >= 0.0f ? "+" : "")
+               + juce::String(juce::roundToInt(latestPacket.detuneCents)) + "c")
             : "---";
         g.setColour(pal.textMain);
-        g.setFont(lookAndFeel.getHeavyFontOptions(9.5f * scale));
-        g.drawText(centStr, juce::Rectangle<float>(area.getX(), area.getBottom() - readoutH - bottomPad, area.getWidth(), readoutH),
+        g.setFont(lookAndFeel.getMediumFontOptions(12.0f));
+        g.drawText(centStr,
+                   juce::Rectangle<float>(detuneX, geo.readoutRect.getY(),
+                                          detuneW, geo.readoutRect.getHeight()),
                    juce::Justification::centred, false);
     }
 
@@ -401,6 +544,18 @@ private:
 
     float viewCenterMidi       = 60.0f; // C4 centered initially
     float targetViewCenterMidi = 60.0f;
+    int spanSemitones = kDefaultSpanSemitones;
+
+    // Static background cache (opaque RGB images) and the keys they were built from
+    juce::Image laneTile;
+    juce::Image detuneImage;
+    int cacheTileW = 0, cacheTileH = 0, cacheDetuneW = 0, cacheHeight = 0;
+    int cacheSpan = 0;
+    std::array<bool, 12> cacheScaleMask {};
+    ColorPalette cachePalette {};
+
+    float laneHeightQ = 24.7f; // px per semitone = tileHeightPx / 12
+    int tileHeightPx = 297;
 
     juce::Path inputPath;
     juce::Path targetPath;

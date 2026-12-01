@@ -3,10 +3,20 @@
 
 namespace
 {
-constexpr int kBaseWidth  = 840;
-constexpr int kBaseHeight = 460;
-constexpr int kPresetBarH = 24;
-constexpr int kVisTotalH  = 168; // PresetBar (24) + PitchVisualizer (144)
+// Layout spec (base window 960x600, aspect 16:10):
+//   sidebar 176 | piano roll 784x372 (62%) = header 26 + canvas 346
+//   control deck 784x228 (38%) = header band 22 + 2 rows x 96 + bottom margin 14
+constexpr int kBaseWidth    = 960;
+constexpr int kBaseHeight   = 600;
+constexpr int kSidebarW     = 176;
+constexpr int kHeaderH      = 26;
+constexpr int kCanvasH      = 346;
+constexpr int kVisH         = kHeaderH + kCanvasH; // 372
+constexpr int kBandH        = 22;
+constexpr int kRowH         = 96;
+constexpr int kBottomMargin = 14;
+constexpr int kColW1        = 208;
+constexpr int kColW234      = 192;
 
 void addHexagonToPath(juce::Path& path, float cx, float cy, float radius)
 {
@@ -54,7 +64,8 @@ juce::String formatTargetNoteReadout(const sdtune::PitchPacket& pkt, float calib
 SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
     : AudioProcessorEditor(&p),
       audioProcessor(p),
-      visualizer(p, lookAndFeel)
+      visualizer(p, lookAndFeel),
+      calibControl(p, lookAndFeel)
 {
     setLookAndFeel(&lookAndFeel);
 
@@ -65,21 +76,54 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
     setResizable(true, true);
     if (auto* boundsConstrainer = getConstrainer())
     {
-        boundsConstrainer->setFixedAspectRatio(static_cast<double>(kBaseWidth) / static_cast<double>(kBaseHeight));
-        boundsConstrainer->setMinimumSize(630, 345);
-        boundsConstrainer->setMaximumSize(1680, 920);
+        boundsConstrainer->setFixedAspectRatio(16.0 / 10.0);
+        boundsConstrainer->setMinimumSize(720, 450);
+        // Maximum 1920x1200, clamped to the Full HD work-area height
+        int maxH = 1200;
+        if (auto* primary = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
+            maxH = juce::jmin(1200, primary->userArea.getHeight());
+        boundsConstrainer->setMaximumSize(juce::roundToInt(static_cast<float>(maxH) * 16.0f / 10.0f), maxH);
     }
     setSize(kBaseWidth, kBaseHeight);
 
     addAndMakeVisible(visualizer);
+    addAndMakeVisible(calibControl);
 
-    // Top-right 6 Factory Preset Pills
+    // Header range switch (piano roll: 14 / 24 semitones)
+    range14Button.setClickingTogglesState(true);
+    range14Button.setToggleState(true, juce::dontSendNotification);
+    range14Button.setTooltip("Piano roll range: 14 semitones");
+    range14Button.onClick = [this]
+    {
+        visualizer.setSpanSemitones(14);
+        range14Button.setToggleState(true, juce::dontSendNotification);
+        range24Button.setToggleState(false, juce::dontSendNotification);
+    };
+    addAndMakeVisible(range14Button);
+
+    range24Button.setClickingTogglesState(true);
+    range24Button.setToggleState(false, juce::dontSendNotification);
+    range24Button.setTooltip("Piano roll range: 24 semitones");
+    range24Button.onClick = [this]
+    {
+        visualizer.setSpanSemitones(24);
+        range24Button.setToggleState(true, juce::dontSendNotification);
+        range14Button.setToggleState(false, juce::dontSendNotification);
+    };
+    addAndMakeVisible(range24Button);
+
+    // Top-right 6 Factory Preset Pills (short labels fit the 26 px header bar;
+    // full preset names are shown as tooltips)
+    static constexpr std::array<const char*, sdtune::kNumFactoryPresets> kPresetShortNames = {
+        "INIT", "KEROVEE", "NATURAL", "OCTAVE", "3RD HARM", "FORMANT"
+    };
     lastPresetIdx = audioProcessor.getCurrentProgram();
     lastObservedProgram = lastPresetIdx;
     for (int i = 0; i < sdtune::kNumFactoryPresets; ++i)
     {
         auto& btn = presetButtons[static_cast<size_t>(i)];
-        btn.setButtonText(sdtune::kFactoryPresets[i].name);
+        btn.setButtonText(kPresetShortNames[static_cast<size_t>(i)]);
+        btn.setTooltip(sdtune::kFactoryPresets[static_cast<size_t>(i)].name);
         btn.setClickingTogglesState(false);
         btn.setToggleState(i == lastPresetIdx, juce::dontSendNotification);
         btn.onClick = [this, i]
@@ -123,6 +167,7 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
     {
         setupToggleButton(scaleNoteButtons[i], sdtune::kScaleParamIds[i], sdtune::kNoteNames[i],
                           kIsBlack[i], scaleNoteAttachments[i]);
+        scaleNoteButtons[i].getProperties().set("pianoKey", true);
     }
 
     scalePresetButton.setClickingTogglesState(false);
@@ -174,12 +219,10 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
         return (iv > 0 ? "+" : "") + juce::String(iv) + " c";
     };
 
-    // Column 2: CORRECTION & MIX
+    // Column 2: CORRECTION & MIX (SPEED / NUANCE / AMOUNT + BYP LVL / BYP PAN / MASTER)
     setupKnob(tuneSpeedKnob, "tune_speed", "SPEED",  false, fmtPct, parseStandardUnitValue);
     setupKnob(nuanceKnob,    "nuance",     "NUANCE", false, fmtPct, parseStandardUnitValue);
     setupKnob(amountKnob,    "amount",     "AMOUNT", false, fmtPct, parseStandardUnitValue);
-    setupKnob(calibKnob,     "calib",      "CALIB",  false,
-              [](double v) { return juce::String(v, 1) + " Hz"; }, parseStandardUnitValue);
     setupKnob(bypLevelKnob,  "byp_level",  "BYP LVL", false, fmtDb, parseDb);
     setupKnob(bypPanKnob,    "byp_pan",    "BYP PAN", true,  fmtPan, parsePan);
     setupKnob(masterVolKnob, "master_vol", "MASTER",  true,
@@ -216,7 +259,7 @@ SDTuneAudioProcessorEditor::~SDTuneAudioProcessorEditor()
     stopTimer();
 
     auto removeSliderListener = [this](LabeledKnob& k) { k.slider.removeMouseListener(this); };
-    for (auto* k : { &tuneSpeedKnob, &nuanceKnob, &amountKnob, &calibKnob, &bypLevelKnob, &bypPanKnob, &masterVolKnob,
+    for (auto* k : { &tuneSpeedKnob, &nuanceKnob, &amountKnob, &bypLevelKnob, &bypPanKnob, &masterVolKnob,
                      &t1LevelKnob, &t1PanKnob, &t1TransKnob, &t1FineKnob, &t1ShiftKnob,
                      &t2LevelKnob, &t2PanKnob, &t2TransKnob, &t2FineKnob, &t2ShiftKnob })
     {
@@ -241,7 +284,7 @@ void SDTuneAudioProcessorEditor::setupKnob(LabeledKnob& knob, const juce::String
                                            std::function<double(const juce::String&)> textParser)
 {
     knob.slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-    knob.slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 72, 13);
+    knob.slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 60, 16);
     knob.slider.setMouseDragSensitivity(240);
     knob.slider.setComponentID(paramId);
     knob.slider.getProperties().set("bipolar", bipolar);
@@ -266,7 +309,7 @@ void SDTuneAudioProcessorEditor::setupKnob(LabeledKnob& knob, const juce::String
 
     knob.label.setText(name, juce::dontSendNotification);
     knob.label.setJustificationType(juce::Justification::centred);
-    knob.label.setFont(lookAndFeel.getNumericFontOptions(9.5f));
+    knob.label.setFont(lookAndFeel.getMediumFontOptions(11.5f));
     addAndMakeVisible(knob.label);
 }
 
@@ -283,6 +326,42 @@ void SDTuneAudioProcessorEditor::setupToggleButton(
 
     attachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
         audioProcessor.getAPVTS(), paramId, btn);
+}
+
+SDTuneAudioProcessorEditor::HeaderLayout SDTuneAudioProcessorEditor::getHeaderLayout() const
+{
+    const float scaleX = static_cast<float>(getWidth()) / static_cast<float>(kBaseWidth);
+    const float scaleY = static_cast<float>(getHeight()) / static_cast<float>(kBaseHeight);
+    const int sidebarW = juce::roundToInt(static_cast<float>(kSidebarW) * scaleX);
+    const int headerH  = juce::roundToInt(static_cast<float>(kHeaderH) * scaleY);
+    const int ctrlH    = juce::roundToInt(20.0f * scaleY);
+    const int ctrlY    = (headerH - ctrlH) / 2;
+
+    HeaderLayout layout;
+    int x = sidebarW + juce::roundToInt(8.0f * scaleX);
+    layout.titleRect = { x, 0, juce::roundToInt(84.0f * scaleX), headerH };
+    x = layout.titleRect.getRight() + juce::roundToInt(4.0f * scaleX);
+    layout.readoutRect = { x, 0, juce::roundToInt(56.0f * scaleX), headerH };
+    x = layout.readoutRect.getRight() + juce::roundToInt(8.0f * scaleX);
+
+    const int rangeW = juce::roundToInt(36.0f * scaleX);
+    const int rangeGap = juce::roundToInt(4.0f * scaleX);
+    layout.range14Rect = { x, ctrlY, rangeW, ctrlH };
+    layout.range24Rect = { x + rangeW + rangeGap, ctrlY, rangeW, ctrlH };
+    x = layout.range24Rect.getRight() + juce::roundToInt(8.0f * scaleX);
+
+    const int calibW = juce::roundToInt(124.0f * scaleX);
+    const int calibX = getWidth() - calibW - juce::roundToInt(8.0f * scaleX);
+    layout.calibRect = { calibX, ctrlY, calibW, ctrlH };
+
+    const int pillsX = x;
+    const int pillsW = calibX - juce::roundToInt(8.0f * scaleX) - pillsX;
+    const int pillGap = juce::roundToInt(4.0f * scaleX);
+    const int pillW = (pillsW - pillGap * (sdtune::kNumFactoryPresets - 1)) / sdtune::kNumFactoryPresets;
+    for (int i = 0; i < sdtune::kNumFactoryPresets; ++i)
+        layout.presetRects[static_cast<size_t>(i)] = { pillsX + i * (pillW + pillGap), ctrlY, pillW, ctrlH };
+
+    return layout;
 }
 
 void SDTuneAudioProcessorEditor::showScalePresetMenu()
@@ -405,6 +484,8 @@ void SDTuneAudioProcessorEditor::updateVisualStates()
     lastT2Muted = (apvts.getRawParameterValue("t2_level")->load() <= -59.9f);
     lastBypMuted = (apvts.getRawParameterValue("byp_level")->load() <= -59.9f);
 
+    calibControl.refreshFromParameter();
+
     const auto& pal = lookAndFeel.getCurrentPalette();
     auto setBypassState = [&pal](LabeledKnob& k, bool bypassed)
     {
@@ -415,7 +496,7 @@ void SDTuneAudioProcessorEditor::updateVisualStates()
     };
 
     // Correction & Mix knobs keep active color
-    for (auto* k : { &tuneSpeedKnob, &nuanceKnob, &amountKnob, &calibKnob, &masterVolKnob })
+    for (auto* k : { &tuneSpeedKnob, &nuanceKnob, &amountKnob, &masterVolKnob })
         setBypassState(*k, false);
     setBypassState(bypLevelKnob, false);         // LVL itself is always active
     setBypassState(bypPanKnob, lastBypMuted);    // PAN dims when LVL is MUTE
@@ -449,7 +530,7 @@ void SDTuneAudioProcessorEditor::applyTheme()
     lightDarkButton.setButtonText(isDarkTheme ? "DARK" : "LIGHT");
     colorThemeButton.setButtonText(isCyanTheme ? "CYN" : "ORG");
 
-    for (auto* k : { &tuneSpeedKnob, &nuanceKnob, &amountKnob, &calibKnob, &bypLevelKnob, &bypPanKnob, &masterVolKnob,
+    for (auto* k : { &tuneSpeedKnob, &nuanceKnob, &amountKnob, &bypLevelKnob, &bypPanKnob, &masterVolKnob,
                      &t1LevelKnob, &t1PanKnob, &t1TransKnob, &t1FineKnob, &t1ShiftKnob,
                      &t2LevelKnob, &t2PanKnob, &t2TransKnob, &t2FineKnob, &t2ShiftKnob })
     {
@@ -517,7 +598,9 @@ void SDTuneAudioProcessorEditor::timerCallback()
     if (teleChanged)
     {
         lastTelePacket = pkt;
-        repaint(0, 0, juce::roundToInt(164.0f * static_cast<float>(getWidth()) / static_cast<float>(kBaseWidth)), getHeight());
+        repaint(0, 0, juce::roundToInt(static_cast<float>(kSidebarW) * static_cast<float>(getWidth())
+                                       / static_cast<float>(kBaseWidth)), getHeight());
+        repaint(getHeaderLayout().readoutRect);
     }
 }
 
@@ -530,7 +613,8 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
     const float scaleX = static_cast<float>(getWidth()) / static_cast<float>(kBaseWidth);
     const float scaleY = static_cast<float>(getHeight()) / static_cast<float>(kBaseHeight);
     const float scale  = juce::jmin(scaleX, scaleY);
-    const float sbW    = static_cast<float>(getWidth()) * (164.0f / static_cast<float>(kBaseWidth));
+    const float sbW    = static_cast<float>(getWidth()) * (static_cast<float>(kSidebarW)
+                                                            / static_cast<float>(kBaseWidth));
 
     // Upper-right accent hexagon + 45-degree bent framing lines
     {
@@ -553,16 +637,16 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
     // Lower asymmetric Y2K Honeycomb Cluster (below status badge)
     struct HexSpec { float x; float y; float r; int style; };
     const HexSpec cluster[] = {
-        {  36.0f, 306.0f, 18.0f, 0 },
-        {  68.0f, 323.0f, 18.0f, 1 },
-        {  36.0f, 341.0f, 17.0f, 2 },
-        { 100.0f, 306.0f, 14.0f, 0 },
-        { 100.0f, 340.0f, 15.0f, 0 },
-        {  68.0f, 359.0f, 14.0f, 1 },
-        {  14.0f, 324.0f, 11.0f, 1 },
-        {  16.0f, 366.0f, 10.0f, 0 },
-        { 124.0f, 364.0f, 11.0f, 2 },
-        { 128.0f, 282.0f,  9.5f, 0 }
+        {  36.0f, 340.0f, 18.0f, 0 },
+        {  68.0f, 357.0f, 18.0f, 1 },
+        {  36.0f, 375.0f, 17.0f, 2 },
+        { 100.0f, 340.0f, 14.0f, 0 },
+        { 100.0f, 374.0f, 15.0f, 0 },
+        {  68.0f, 393.0f, 14.0f, 1 },
+        {  14.0f, 358.0f, 11.0f, 1 },
+        {  16.0f, 400.0f, 10.0f, 0 },
+        { 124.0f, 398.0f, 11.0f, 2 },
+        { 128.0f, 316.0f,  9.5f, 0 }
     };
 
     for (const auto& h : cluster)
@@ -590,17 +674,17 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
     for (int k = 0; k < 2; ++k)
     {
         const float off = static_cast<float>(k) * 3.8f * scale;
-        sidebarDecorStrokePath.startNewSubPath(0.0f, 276.0f * scaleY + off);
-        sidebarDecorStrokePath.lineTo(28.0f * scaleX - off * 0.5f, 276.0f * scaleY + off);
-        sidebarDecorStrokePath.lineTo(46.0f * scaleX - off * 0.5f, 294.0f * scaleY + off);
-        sidebarDecorStrokePath.lineTo(116.0f * scaleX, 294.0f * scaleY + off);
-        sidebarDecorStrokePath.lineTo(134.0f * scaleX + off * 0.5f, 276.0f * scaleY + off);
-        sidebarDecorStrokePath.lineTo(sbW - 20.0f * scaleX, 276.0f * scaleY + off);
+        sidebarDecorStrokePath.startNewSubPath(0.0f, 310.0f * scaleY + off);
+        sidebarDecorStrokePath.lineTo(28.0f * scaleX - off * 0.5f, 310.0f * scaleY + off);
+        sidebarDecorStrokePath.lineTo(46.0f * scaleX - off * 0.5f, 328.0f * scaleY + off);
+        sidebarDecorStrokePath.lineTo(116.0f * scaleX, 328.0f * scaleY + off);
+        sidebarDecorStrokePath.lineTo(134.0f * scaleX + off * 0.5f, 310.0f * scaleY + off);
+        sidebarDecorStrokePath.lineTo(sbW - 20.0f * scaleX, 310.0f * scaleY + off);
 
-        sidebarDecorStrokePath.startNewSubPath(0.0f, 392.0f * scaleY - off);
-        sidebarDecorStrokePath.lineTo(84.0f * scaleX, 392.0f * scaleY - off);
-        sidebarDecorStrokePath.lineTo(104.0f * scaleX + off * 0.5f, 372.0f * scaleY - off);
-        sidebarDecorStrokePath.lineTo(sbW - 6.0f * scaleX, 372.0f * scaleY - off);
+        sidebarDecorStrokePath.startNewSubPath(0.0f, 448.0f * scaleY - off);
+        sidebarDecorStrokePath.lineTo(84.0f * scaleX, 448.0f * scaleY - off);
+        sidebarDecorStrokePath.lineTo(104.0f * scaleX + off * 0.5f, 428.0f * scaleY - off);
+        sidebarDecorStrokePath.lineTo(sbW - 6.0f * scaleX, 428.0f * scaleY - off);
     }
 }
 
@@ -611,9 +695,9 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
     const float scaleY = static_cast<float>(getHeight()) / static_cast<float>(kBaseHeight);
     const float scale  = juce::jmin(scaleX, scaleY);
 
-    const float sidebarW = 164.0f * scaleX;
-    const float presetH  = static_cast<float>(kPresetBarH) * scaleY;
-    const float visH     = static_cast<float>(kVisTotalH) * scaleY;
+    const float sidebarW = static_cast<float>(kSidebarW) * scaleX;
+    const float headerH  = static_cast<float>(kHeaderH) * scaleY;
+    const float visH     = static_cast<float>(kVisH) * scaleY;
 
     // 1. Opaque main background
     g.fillAll(pal.baseBg);
@@ -637,7 +721,7 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
 
         // 4 vertical dots
         const float dotCx     = sidebarW - 13.0f * scaleX;
-        const float dotStartY = 304.0f * scaleY;
+        const float dotStartY = 338.0f * scaleY;
         const float dotDia    = 5.5f * scale;
         const float dotStep   = 10.0f * scaleY;
         for (int i = 0; i < 4; ++i)
@@ -656,51 +740,51 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
     g.setColour(pal.textMain);
     g.fillRect(sidebarW - 1.5f, 0.0f, 1.5f, static_cast<float>(getHeight()));
 
-    // Sidebar title & spec tag
+    // Sidebar title & spec tag (fonts are base sizes; the LookAndFeel scales them)
     g.setColour(pal.textInverted);
-    g.setFont(lookAndFeel.getHeavyFontOptions(22.0f * scaleY));
-    g.drawFittedText("SD-Tune", juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(9.0f * scaleY),
+    g.setFont(lookAndFeel.getHeavyFontOptions(22.0f));
+    g.drawFittedText("SD-Tune", juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(10.0f * scaleY),
                                                        juce::roundToInt(sidebarW - 26.0f * scaleX), juce::roundToInt(27.0f * scaleY)),
-                     juce::Justification::centredLeft, 1, 0.85f);
+                     juce::Justification::centredLeft, 1, 0.88f);
 
-    g.setFont(lookAndFeel.getNumericFontOptions(10.2f * scaleY));
-    g.drawFittedText("PITCH & HARMONY", juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(36.0f * scaleY),
+    g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
+    g.drawFittedText("PITCH & HARMONY", juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(38.0f * scaleY),
                                                                juce::roundToInt(sidebarW - 22.0f * scaleX), juce::roundToInt(13.0f * scaleY)),
-                     juce::Justification::centredLeft, 1);
+                     juce::Justification::centredLeft, 1, 0.88f);
 
     g.setColour(pal.headerBandBg);
-    g.fillRect(11.0f * scaleX, 51.0f * scaleY, sidebarW - 24.0f * scaleX, 13.0f * scaleY);
+    g.fillRect(11.0f * scaleX, 54.0f * scaleY, sidebarW - 24.0f * scaleX, 14.0f * scaleY);
     g.setColour(pal.textInverted);
-    g.setFont(lookAndFeel.getNumericFontOptions(7.8f * scaleY));
+    g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
     g.drawFittedText("YIN + PSOLA // DUAL TONE",
-                     juce::Rectangle<int>(juce::roundToInt(14.0f * scaleX), juce::roundToInt(51.0f * scaleY),
-                                          juce::roundToInt(sidebarW - 30.0f * scaleX), juce::roundToInt(13.0f * scaleY)),
-                     juce::Justification::centredLeft, 1, 0.78f);
+                     juce::Rectangle<int>(juce::roundToInt(14.0f * scaleX), juce::roundToInt(54.0f * scaleY),
+                                          juce::roundToInt(sidebarW - 30.0f * scaleX), juce::roundToInt(14.0f * scaleY)),
+                     juce::Justification::centredLeft, 1, 0.88f);
 
     // Sidebar Monitors: DETECTED PITCH & TARGET NOTE
     g.setColour(pal.textInverted);
-    g.setFont(lookAndFeel.getNumericFontOptions(10.5f * scaleY));
-    g.drawText("DETECTED PITCH", juce::Rectangle<float>(11.0f * scaleX, 74.0f * scaleY, sidebarW - 22.0f * scaleX, 13.0f * scaleY),
+    g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
+    g.drawText("DETECTED PITCH", juce::Rectangle<float>(11.0f * scaleX, 82.0f * scaleY, sidebarW - 22.0f * scaleX, 13.0f * scaleY),
                juce::Justification::centredLeft, false);
 
-    g.setFont(lookAndFeel.getHeavyFontOptions(20.0f * scaleY));
+    g.setFont(lookAndFeel.getHeavyFontOptions(20.0f));
     g.drawFittedText(formatDetectedPitchReadout(lastTelePacket),
-                     juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(88.0f * scaleY),
-                                          juce::roundToInt(sidebarW - 22.0f * scaleX), juce::roundToInt(24.0f * scaleY)),
-                     juce::Justification::centredLeft, 1, 0.80f);
+                     juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(96.0f * scaleY),
+                                          juce::roundToInt(sidebarW - 22.0f * scaleX), juce::roundToInt(26.0f * scaleY)),
+                     juce::Justification::centredLeft, 1, 0.88f);
 
-    g.setFont(lookAndFeel.getNumericFontOptions(10.5f * scaleY));
-    g.drawText("TARGET NOTE", juce::Rectangle<float>(11.0f * scaleX, 121.0f * scaleY, sidebarW - 22.0f * scaleX, 13.0f * scaleY),
+    g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
+    g.drawText("TARGET NOTE", juce::Rectangle<float>(11.0f * scaleX, 130.0f * scaleY, sidebarW - 22.0f * scaleX, 13.0f * scaleY),
                juce::Justification::centredLeft, false);
 
-    g.setFont(lookAndFeel.getHeavyFontOptions(18.0f * scaleY));
+    g.setFont(lookAndFeel.getHeavyFontOptions(20.0f));
     g.drawFittedText(formatTargetNoteReadout(lastTelePacket, lastCalibHz),
-                     juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(135.0f * scaleY),
-                                          juce::roundToInt(sidebarW - 22.0f * scaleX), juce::roundToInt(24.0f * scaleY)),
-                     juce::Justification::centredLeft, 1, 0.78f);
+                     juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(144.0f * scaleY),
+                                          juce::roundToInt(sidebarW - 22.0f * scaleX), juce::roundToInt(26.0f * scaleY)),
+                     juce::Justification::centredLeft, 1, 0.88f);
 
     // Capsule Status Badge (TUNE: SCALE / TUNE: MIDI / TUNE: CHORD / THRU (UNVOICED))
-    const auto badgeRect = juce::Rectangle<float>(11.0f * scaleX, 169.0f * scaleY, sidebarW - 24.0f * scaleX, 24.0f * scaleY);
+    const auto badgeRect = juce::Rectangle<float>(11.0f * scaleX, 180.0f * scaleY, sidebarW - 24.0f * scaleX, 24.0f * scaleY);
     const float badgeCorner = badgeRect.getHeight() * 0.5f;
 
     juce::String badgeText = "THRU (UNVOICED)";
@@ -724,42 +808,53 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
         g.fillRoundedRectangle(badgeRect, badgeCorner);
         g.setColour(pal.textInverted);
     }
-    g.setFont(lookAndFeel.getHeavyFontOptions(9.8f * scaleY));
-    g.drawFittedText(badgeText, badgeRect.reduced(5.0f * scaleX, 0.0f).toNearestInt(), juce::Justification::centred, 1, 0.80f);
+    g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
+    g.drawFittedText(badgeText, badgeRect.reduced(5.0f * scaleX, 0.0f).toNearestInt(), juce::Justification::centred, 1, 0.88f);
 
     // Sidebar Micro-tag for PDC fixed latency
     g.setColour(pal.textInverted);
-    g.setFont(lookAndFeel.getNumericFontOptions(8.5f * scaleY));
-    g.drawText("16.0 ms PDC // ZERO-ALLOC",
-               juce::Rectangle<float>(11.0f * scaleX, 200.0f * scaleY, sidebarW - 22.0f * scaleX, 12.0f * scaleY),
-               juce::Justification::centredLeft, false);
+    g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
+    g.drawFittedText("16.0 ms PDC // ZERO-ALLOC",
+                     juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(210.0f * scaleY),
+                                          juce::roundToInt(sidebarW - 22.0f * scaleX), juce::roundToInt(12.0f * scaleY)),
+                     juce::Justification::centredLeft, 1, 0.88f);
 
-    // 3. Top-right Preset Bar strip
-    g.setColour(pal.baseBg);
-    g.fillRect(sidebarW, 0.0f, static_cast<float>(getWidth()) - sidebarW, presetH);
+    // 3. Inline header bar (26 px): title, realtime readout, range switch, presets, CALIB
+    const auto header = getHeaderLayout();
     g.setColour(pal.textMain);
-    g.fillRect(sidebarW, presetH - 1.5f, static_cast<float>(getWidth()) - sidebarW, 1.5f);
+    g.fillRect(sidebarW, headerH - 1.5f, static_cast<float>(getWidth()) - sidebarW, 1.5f);
 
-    g.setFont(lookAndFeel.getNumericFontOptions(9.0f * scaleY));
-    g.drawFittedText("PRESETS",
-                     juce::Rectangle<int>(juce::roundToInt(sidebarW + 8.0f * scaleX), 0,
-                                          juce::roundToInt(60.0f * scaleX), juce::roundToInt(presetH - 1.5f)),
-                     juce::Justification::centredLeft, 1, 0.85f);
+    g.setFont(lookAndFeel.getNumericFontOptions(12.5f));
+    g.drawText("PITCH SCOPE", header.titleRect.toFloat(), juce::Justification::centredLeft, false);
+
+    g.setFont(lookAndFeel.getMediumFontOptions(12.0f));
+    g.drawText(formatDetectedPitchReadout(lastTelePacket), header.readoutRect.toFloat(),
+               juce::Justification::centredLeft, false);
 
     // 4. Visualizer/Control Horizontal Divider & 4-Column Dividers
     g.setColour(pal.textMain);
     g.fillRect(sidebarW, visH - 1.0f, static_cast<float>(getWidth()) - sidebarW, 1.5f);
 
     const float ctrlX = sidebarW;
-    const float ctrlW = static_cast<float>(getWidth()) - sidebarW;
-    const float colW  = ctrlW / 4.0f;
+    const float colXf[4] = {
+        ctrlX,
+        ctrlX + static_cast<float>(kColW1) * scaleX,
+        ctrlX + static_cast<float>(kColW1 + kColW234) * scaleX,
+        ctrlX + static_cast<float>(kColW1 + kColW234 * 2) * scaleX
+    };
+    const float colWf[4] = {
+        static_cast<float>(kColW1) * scaleX,
+        static_cast<float>(kColW234) * scaleX,
+        static_cast<float>(kColW234) * scaleX,
+        static_cast<float>(kColW234) * scaleX
+    };
 
     for (int i = 1; i < 4; ++i)
-        g.fillRect(ctrlX + colW * static_cast<float>(i) - 0.75f, visH, 1.5f, static_cast<float>(getHeight()) - visH);
+        g.fillRect(colXf[i] - 0.75f, visH, 1.5f, static_cast<float>(getHeight()) - visH);
 
-    // 5. 4 Solid Header Bands
-    const float bandH = 18.0f * scaleY;
-    const float bandY = visH + 3.0f * scaleY;
+    // 5. 4 Solid Header Bands (22 px)
+    const float bandH = static_cast<float>(kBandH) * scaleY;
+    const float bandY = visH;
     const char* colTitles[4] = {
         "1. SCALE & TUNE TO",
         "2. CORRECTION & MIX",
@@ -768,67 +863,46 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
     };
     for (int i = 0; i < 4; ++i)
     {
-        const auto bandRect = juce::Rectangle<float>(ctrlX + colW * static_cast<float>(i) + 4.0f * scaleX,
+        const auto bandRect = juce::Rectangle<float>(colXf[i] + 4.0f * scaleX,
                                                      bandY,
-                                                     colW - 8.0f * scaleX,
+                                                     colWf[i] - 8.0f * scaleX,
                                                      bandH);
         const bool dimHeader = (i == 2 && lastT1Muted) || (i == 3 && lastT2Muted);
         g.setColour(dimHeader ? pal.borderLine : pal.headerBandBg);
         g.fillRect(bandRect);
 
         g.setColour(dimHeader ? pal.textMain : pal.textInverted);
-        g.setFont(lookAndFeel.getHeavyFontOptions(9.2f * scaleY));
+        g.setFont(lookAndFeel.getNumericFontOptions(12.5f));
         g.drawFittedText(colTitles[i], bandRect.reduced(5.0f * scaleX, 0.0f).toNearestInt(),
-                         juce::Justification::centredLeft, 1, 0.78f);
+                         juce::Justification::centredLeft, 1, 0.88f);
     }
-
-    // Subtle footer micro-specs in Col 1, Col 3, Col 4 Row 3
-    const float footerY = visH + 218.0f * scaleY;
-    g.setColour(pal.borderLine);
-    g.setFont(lookAndFeel.getNumericFontOptions(8.2f * scaleY));
-    g.drawFittedText("CHROMATIC WHEN ALL OFF\nLAST-NOTE MIDI PRIORITY",
-                     juce::Rectangle<int>(juce::roundToInt(ctrlX + 6.0f * scaleX), juce::roundToInt(footerY),
-                                          juce::roundToInt(colW - 12.0f * scaleX), juce::roundToInt(30.0f * scaleY)),
-                     juce::Justification::centred, 2);
-    g.drawFittedText(lastT1Muted ? "VOICE 1 MUTED (-60 dB)" : "MAIN PITCH VOICE\nCATMULL-ROM OLA",
-                     juce::Rectangle<int>(juce::roundToInt(ctrlX + colW * 2.0f + 6.0f * scaleX), juce::roundToInt(footerY),
-                                          juce::roundToInt(colW - 12.0f * scaleX), juce::roundToInt(30.0f * scaleY)),
-                     juce::Justification::centred, 2);
-    g.drawFittedText(lastT2Muted ? "HARMONY MUTED\nCPU LOOP SKIPPED" : "HARMONY VOICE\nSHARED BASE PITCH",
-                     juce::Rectangle<int>(juce::roundToInt(ctrlX + colW * 3.0f + 6.0f * scaleX), juce::roundToInt(footerY),
-                                          juce::roundToInt(colW - 12.0f * scaleX), juce::roundToInt(30.0f * scaleY)),
-                     juce::Justification::centred, 2);
 }
 
 void SDTuneAudioProcessorEditor::resized()
 {
-    rebuildSidebarDecorPath();
-
     const float scaleX = static_cast<float>(getWidth()) / static_cast<float>(kBaseWidth);
     const float scaleY = static_cast<float>(getHeight()) / static_cast<float>(kBaseHeight);
+    const float scale  = juce::jmin(scaleX, scaleY);
+    lookAndFeel.setUiScale(scale);
 
-    const int sidebarW = juce::roundToInt(164.0f * scaleX);
-    const int presetH  = juce::roundToInt(static_cast<float>(kPresetBarH) * scaleY);
-    const int visH     = juce::roundToInt(static_cast<float>(kVisTotalH) * scaleY);
+    rebuildSidebarDecorPath();
 
-    // Top-right Preset Bar (6 Factory Preset pills)
+    const int sidebarW = juce::roundToInt(static_cast<float>(kSidebarW) * scaleX);
+    const int headerH  = juce::roundToInt(static_cast<float>(kHeaderH) * scaleY);
+    const int visH     = juce::roundToInt(static_cast<float>(kVisH) * scaleY);
+
+    // Inline header bar controls
     {
-        const int barX = sidebarW + juce::roundToInt(70.0f * scaleX);
-        const int barW = getWidth() - barX - juce::roundToInt(6.0f * scaleX);
-        const int btnGap = juce::roundToInt(3.0f * scaleX);
-        const int btnW = (barW - btnGap * 5) / 6;
-        const int btnH = juce::roundToInt(17.0f * scaleY);
-        const int btnY = (presetH - btnH) / 2;
-
+        const auto header = getHeaderLayout();
+        range14Button.setBounds(header.range14Rect);
+        range24Button.setBounds(header.range24Rect);
         for (int i = 0; i < sdtune::kNumFactoryPresets; ++i)
-        {
-            presetButtons[static_cast<size_t>(i)].setBounds(
-                barX + i * (btnW + btnGap), btnY, btnW, btnH);
-        }
+            presetButtons[static_cast<size_t>(i)].setBounds(header.presetRects[static_cast<size_t>(i)]);
+        calibControl.setBounds(header.calibRect);
     }
 
-    // Top-right Visualizer below Preset Bar
-    visualizer.setBounds(sidebarW, presetH, getWidth() - sidebarW, visH - presetH);
+    // Piano roll canvas below the header bar
+    visualizer.setBounds(sidebarW, headerH, getWidth() - sidebarW, visH - headerH);
 
     // Bottom of Sidebar: Theme toggle pills
     {
@@ -839,42 +913,53 @@ void SDTuneAudioProcessorEditor::resized()
         colorThemeButton.setBounds(sidebarW - btnW - juce::roundToInt(11.0f * scaleX), btnY, btnW, btnH);
     }
 
-    // Bottom-right 4 Columns (bottom margin 12px)
+    // Control deck: header band 22 + 2 rows x 96 + bottom margin 14
     const int ctrlX = sidebarW;
-    const int ctrlY = visH + juce::roundToInt(24.0f * scaleY);
-    const int ctrlW = getWidth() - sidebarW;
-    const int ctrlH = getHeight() - ctrlY - juce::roundToInt(12.0f * scaleY);
-    const int colW  = ctrlW / 4;
+    const int ctrlY = visH + juce::roundToInt(static_cast<float>(kBandH) * scaleY);
+    const int ctrlH = getHeight() - ctrlY - juce::roundToInt(static_cast<float>(kBottomMargin) * scaleY);
+    const int rowH  = ctrlH / 2;
 
-    const int rowH = ctrlH / 4;
-
-    auto colRect = [&](int idx) -> juce::Rectangle<int>
-    {
-        return juce::Rectangle<int>(ctrlX + colW * idx, ctrlY, colW, ctrlH)
-            .reduced(juce::roundToInt(4.0f * scaleX), 0);
+    const int colX[4] = {
+        ctrlX,
+        ctrlX + juce::roundToInt(static_cast<float>(kColW1) * scaleX),
+        ctrlX + juce::roundToInt(static_cast<float>(kColW1 + kColW234) * scaleX),
+        ctrlX + juce::roundToInt(static_cast<float>(kColW1 + kColW234 * 2) * scaleX)
+    };
+    const int colW[4] = {
+        juce::roundToInt(static_cast<float>(kColW1) * scaleX),
+        juce::roundToInt(static_cast<float>(kColW234) * scaleX),
+        juce::roundToInt(static_cast<float>(kColW234) * scaleX),
+        juce::roundToInt(static_cast<float>(kColW234) * scaleX)
     };
 
+    // Knob cell: label 16 + rotary 50 (outer ~48) + value box 60x16, centred in 64x96
     auto placeKnob = [this, scaleX, scaleY](LabeledKnob& k, juce::Rectangle<int> cell)
     {
-        const int lblH = juce::roundToInt(11.0f * scaleY);
-        k.label.setFont(lookAndFeel.getNumericFontOptions(9.5f * scaleY));
-        k.label.setBounds(cell.removeFromTop(lblH));
+        const int lblH = juce::roundToInt(16.0f * scaleY);
+        const int valH = juce::roundToInt(16.0f * scaleY);
+        const int knobPx = juce::roundToInt(50.0f * juce::jmin(scaleX, scaleY));
+        const int topPad = (cell.getHeight() - (lblH + knobPx + valH)) / 2;
+        k.label.setFont(lookAndFeel.getMediumFontOptions(11.5f));
+        k.label.setBounds(cell.getX(), cell.getY() + topPad, cell.getWidth(), lblH);
         k.slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false,
-                                 juce::jmin(juce::roundToInt(72.0f * scaleX), cell.getWidth()),
-                                 juce::roundToInt(13.0f * scaleY));
-        k.slider.setBounds(cell);
+                                 juce::roundToInt(60.0f * scaleX), valH);
+        k.slider.setBounds(cell.getX(), cell.getY() + topPad + lblH, cell.getWidth(), knobPx + valH);
     };
 
     // Column 1: SCALE & TUNE TO
     {
-        auto col = colRect(0);
-        const int keyAreaH = juce::roundToInt(static_cast<float>(rowH) * 1.5f);
-        auto keyBox = col.removeFromTop(keyAreaH);
-        const int keyH = (keyBox.getHeight() - juce::roundToInt(4.0f * scaleY)) / 2;
-        const int whiteY = keyBox.getY() + keyH + juce::roundToInt(4.0f * scaleY);
-        const int blackY = keyBox.getY();
+        const int innerX = colX[0] + juce::roundToInt(8.0f * scaleX);
+        const int innerW = colW[0] - juce::roundToInt(16.0f * scaleX); // 192
 
-        const float wkW = static_cast<float>(keyBox.getWidth()) / 7.0f;
+        // Row 0: 2-row piano keyboard (black keys top, white keys bottom)
+        auto keyBox = juce::Rectangle<int>(innerX, ctrlY, innerW, rowH);
+        const int keyMargin = juce::roundToInt(2.0f * scaleY);
+        const int keyGap = juce::roundToInt(4.0f * scaleY);
+        const int keyH = (keyBox.getHeight() - keyMargin * 2 - keyGap) / 2;
+        const int blackY = keyBox.getY() + keyMargin;
+        const int whiteY = blackY + keyH + keyGap;
+
+        const float wkW = static_cast<float>(innerW) / 7.0f;
         const int   bkW = juce::roundToInt(wkW * 0.90f);
 
         // White keys indices in 12 notes: C=0, D=2, E=4, F=5, G=7, A=9, B=11
@@ -900,75 +985,68 @@ void SDTuneAudioProcessorEditor::resized()
                 cx - bkW / 2, blackY, bkW, keyH);
         }
 
-        col.removeFromTop(juce::roundToInt(8.0f * scaleY));
-        const int btnH = juce::roundToInt(23.0f * scaleY);
-        scalePresetButton.setBounds(col.removeFromTop(btnH).reduced(4, 0));
+        // Row 1: SCALE PRESET (top half) + SCALE/MIDI/CHORD (bottom half)
+        const int row1Y = ctrlY + rowH;
+        const int halfH = rowH / 2;
+        const int presetBtnH = juce::roundToInt(32.0f * scaleY);
+        scalePresetButton.setBounds(innerX, row1Y + (halfH - presetBtnH) / 2, innerW, presetBtnH);
 
-        col.removeFromTop(juce::roundToInt(8.0f * scaleY));
-        auto modeRow = col.removeFromTop(btnH);
-        const int gap = juce::roundToInt(3.0f * scaleX);
-        const int thirdW = (modeRow.getWidth() - gap * 2) / 3;
-        tuneScaleButton.setBounds(modeRow.getX(), modeRow.getY(), thirdW, btnH);
-        tuneMidiButton.setBounds(modeRow.getX() + thirdW + gap, modeRow.getY(), thirdW, btnH);
-        tuneChordButton.setBounds(modeRow.getX() + (thirdW + gap) * 2, modeRow.getY(), thirdW, btnH);
+        const int modeBtnH = juce::roundToInt(34.0f * scaleY);
+        const int modeBtnW = juce::roundToInt(60.0f * scaleX);
+        const int modeGap = (innerW - modeBtnW * 3) / 2;
+        const int modeY = row1Y + halfH + (halfH - modeBtnH) / 2;
+        tuneScaleButton.setBounds(innerX, modeY, modeBtnW, modeBtnH);
+        tuneMidiButton.setBounds(innerX + modeBtnW + modeGap, modeY, modeBtnW, modeBtnH);
+        tuneChordButton.setBounds(innerX + (modeBtnW + modeGap) * 2, modeY, modeBtnW, modeBtnH);
     }
 
-    // Column 2: CORRECTION & MIX (7 knobs on 2x4 grid)
+    // Column 2: CORRECTION & MIX (3 knobs per row)
     {
-        auto col = colRect(1);
-        const int halfW = col.getWidth() / 2;
+        const int cellW = colW[1] / 3;
+        auto row0 = juce::Rectangle<int>(colX[1], ctrlY, colW[1], rowH);
+        placeKnob(tuneSpeedKnob, row0.removeFromLeft(cellW));
+        placeKnob(nuanceKnob,    row0.removeFromLeft(cellW));
+        placeKnob(amountKnob,    row0);
 
-        auto r0 = col.removeFromTop(rowH);
-        placeKnob(tuneSpeedKnob, r0.removeFromLeft(halfW));
-        placeKnob(nuanceKnob,    r0);
-
-        auto r1 = col.removeFromTop(rowH);
-        placeKnob(amountKnob,    r1.removeFromLeft(halfW));
-        placeKnob(calibKnob,     r1);
-
-        auto r2 = col.removeFromTop(rowH);
-        placeKnob(bypLevelKnob,  r2.removeFromLeft(halfW));
-        placeKnob(bypPanKnob,    r2);
-
-        auto r3 = col.removeFromTop(rowH);
-        placeKnob(masterVolKnob, r3.withSizeKeepingCentre(halfW, r3.getHeight()));
+        auto row1 = juce::Rectangle<int>(colX[1], ctrlY + rowH, colW[1], rowH);
+        placeKnob(bypLevelKnob,  row1.removeFromLeft(cellW));
+        placeKnob(bypPanKnob,    row1.removeFromLeft(cellW));
+        placeKnob(masterVolKnob, row1);
     }
 
     // Column 3: TONE 1 (MAIN)
     {
-        auto col = colRect(2);
-        const int halfW = col.getWidth() / 2;
+        const int cellW = colW[2] / 3;
+        auto row0 = juce::Rectangle<int>(colX[2], ctrlY, colW[2], rowH);
+        placeKnob(t1LevelKnob, row0.removeFromLeft(cellW));
+        placeKnob(t1PanKnob,   row0.removeFromLeft(cellW));
+        placeKnob(t1TransKnob, row0);
 
-        auto r0 = col.removeFromTop(rowH);
-        placeKnob(t1LevelKnob, r0.removeFromLeft(halfW));
-        placeKnob(t1PanKnob,   r0);
-
-        auto r1 = col.removeFromTop(rowH);
-        placeKnob(t1TransKnob, r1.removeFromLeft(halfW));
-        placeKnob(t1FineKnob,  r1);
-
-        auto r2 = col.removeFromTop(rowH);
-        placeKnob(t1ShiftKnob, r2.removeFromLeft(halfW));
-        t1PresvButton.setBounds(r2.withSizeKeepingCentre(halfW - juce::roundToInt(10.0f * scaleX),
-                                                         juce::roundToInt(24.0f * scaleY)));
+        auto row1 = juce::Rectangle<int>(colX[2], ctrlY + rowH, colW[2], rowH);
+        placeKnob(t1FineKnob,  row1.removeFromLeft(cellW));
+        placeKnob(t1ShiftKnob, row1.removeFromLeft(cellW));
+        const int btnW = juce::roundToInt(56.0f * scaleX);
+        const int btnH = juce::roundToInt(34.0f * scaleY);
+        t1PresvButton.setBounds(
+            juce::Rectangle<int>(colX[2] + cellW * 2, ctrlY + rowH, cellW, rowH)
+                .withSizeKeepingCentre(btnW, btnH));
     }
 
     // Column 4: TONE 2 (HARMONY)
     {
-        auto col = colRect(3);
-        const int halfW = col.getWidth() / 2;
+        const int cellW = colW[3] / 3;
+        auto row0 = juce::Rectangle<int>(colX[3], ctrlY, colW[3], rowH);
+        placeKnob(t2LevelKnob, row0.removeFromLeft(cellW));
+        placeKnob(t2PanKnob,   row0.removeFromLeft(cellW));
+        placeKnob(t2TransKnob, row0);
 
-        auto r0 = col.removeFromTop(rowH);
-        placeKnob(t2LevelKnob, r0.removeFromLeft(halfW));
-        placeKnob(t2PanKnob,   r0);
-
-        auto r1 = col.removeFromTop(rowH);
-        placeKnob(t2TransKnob, r1.removeFromLeft(halfW));
-        placeKnob(t2FineKnob,  r1);
-
-        auto r2 = col.removeFromTop(rowH);
-        placeKnob(t2ShiftKnob, r2.removeFromLeft(halfW));
-        t2PresvButton.setBounds(r2.withSizeKeepingCentre(halfW - juce::roundToInt(10.0f * scaleX),
-                                                         juce::roundToInt(24.0f * scaleY)));
+        auto row1 = juce::Rectangle<int>(colX[3], ctrlY + rowH, colW[3], rowH);
+        placeKnob(t2FineKnob,  row1.removeFromLeft(cellW));
+        placeKnob(t2ShiftKnob, row1.removeFromLeft(cellW));
+        const int btnW = juce::roundToInt(56.0f * scaleX);
+        const int btnH = juce::roundToInt(34.0f * scaleY);
+        t2PresvButton.setBounds(
+            juce::Rectangle<int>(colX[3] + cellW * 2, ctrlY + rowH, cellW, rowH)
+                .withSizeKeepingCentre(btnW, btnH));
     }
 }

@@ -94,6 +94,128 @@ private:
     bool wasCtrlReset = false;
 };
 
+/**
+ * Compact calibration control for the piano-roll header bar (26 px high):
+ * shows "CALIB 440.0 Hz", vertical drag changes the value (0.1 Hz/px,
+ * Shift = 0.01 Hz/px), double-click opens an inline text editor.
+ * Automation gestures are begun/ended around drags and text edits.
+ */
+class CalibControl : public juce::Component
+{
+public:
+    CalibControl(SDTuneAudioProcessor& proc, RetroLookAndFeel& laf)
+        : processor(proc), lookAndFeel(laf)
+    {
+        valueLabel.setEditable(true, false, false);
+        valueLabel.setInterceptsMouseClicks(false, false);
+        valueLabel.setJustificationType(juce::Justification::centredRight);
+        valueLabel.onTextChange = [this] { applyLabelText(); };
+        addAndMakeVisible(valueLabel);
+        refreshFromParameter();
+    }
+
+    void refreshFromParameter()
+    {
+        if (dragging || valueLabel.isBeingEdited())
+            return;
+        valueLabel.setText(juce::String(currentHz(), 1) + " Hz", juce::dontSendNotification);
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        const auto& pal = lookAndFeel.getCurrentPalette();
+        g.setColour(pal.textMain);
+        g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
+        g.drawText("CALIB", juce::Rectangle<float>(0.0f, 0.0f, static_cast<float>(getWidth()) * 0.42f,
+                                                    static_cast<float>(getHeight())),
+                   juce::Justification::centredLeft, false);
+    }
+
+    void resized() override
+    {
+        valueLabel.setFont(lookAndFeel.getMediumFontOptions(12.0f));
+        const int labelX = juce::roundToInt(static_cast<float>(getWidth()) * 0.42f);
+        valueLabel.setBounds(labelX, 0, getWidth() - labelX, getHeight());
+    }
+
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        dragStartY = e.position.y;
+        dragStartValue = currentHz();
+        dragging = true;
+        if (auto* param = getCalibParam())
+            param->beginChangeGesture();
+    }
+
+    void mouseDrag(const juce::MouseEvent& e) override
+    {
+        if (! dragging)
+            return;
+        const float step = e.mods.isShiftDown() ? 0.01f : 0.1f; // Hz per px
+        setHz(dragStartValue + (dragStartY - e.position.y) * step);
+    }
+
+    void mouseUp(const juce::MouseEvent&) override
+    {
+        if (! dragging)
+            return;
+        dragging = false;
+        if (auto* param = getCalibParam())
+            param->endChangeGesture();
+        refreshFromParameter();
+    }
+
+    void mouseDoubleClick(const juce::MouseEvent&) override
+    {
+        valueLabel.showEditor();
+    }
+
+private:
+    float currentHz() const
+    {
+        if (auto* v = processor.getAPVTS().getRawParameterValue("calib"))
+            return v->load();
+        return 440.0f;
+    }
+
+    juce::RangedAudioParameter* getCalibParam()
+    {
+        return processor.getAPVTS().getParameter("calib");
+    }
+
+    void setHz(float hz)
+    {
+        const float clamped = juce::jlimit(430.0f, 450.0f, hz);
+        if (auto* param = getCalibParam())
+            param->setValueNotifyingHost(param->convertTo0to1(clamped));
+        valueLabel.setText(juce::String(clamped, 1) + " Hz", juce::dontSendNotification);
+    }
+
+    void applyLabelText()
+    {
+        const double v = valueLabel.getText().trim().getDoubleValue();
+        if (v <= 0.0)
+        {
+            refreshFromParameter();
+            return;
+        }
+        if (auto* param = getCalibParam())
+        {
+            param->beginChangeGesture();
+            setHz(static_cast<float>(v));
+            param->endChangeGesture();
+        }
+        refreshFromParameter();
+    }
+
+    SDTuneAudioProcessor& processor;
+    RetroLookAndFeel& lookAndFeel;
+    juce::Label valueLabel;
+    float dragStartY = 0.0f;
+    float dragStartValue = 440.0f;
+    bool dragging = false;
+};
+
 } // namespace sdtune
 
 class SDTuneAudioProcessorEditor : public juce::AudioProcessorEditor,
@@ -131,15 +253,33 @@ private:
     void applyTheme();
     void rebuildSidebarDecorPath();
 
+    // Inline header bar layout (26 px high, base size): title, realtime readout,
+    // range switch, 6 preset pills, CALIB control. Shared by paint() and resized().
+    struct HeaderLayout
+    {
+        juce::Rectangle<int> titleRect;
+        juce::Rectangle<int> readoutRect;
+        juce::Rectangle<int> range14Rect;
+        juce::Rectangle<int> range24Rect;
+        std::array<juce::Rectangle<int>, sdtune::kNumFactoryPresets> presetRects;
+        juce::Rectangle<int> calibRect;
+    };
+    HeaderLayout getHeaderLayout() const;
+
     SDTuneAudioProcessor& audioProcessor;
     sdtune::RetroLookAndFeel lookAndFeel;
     sdtune::PitchVisualizer visualizer;
+    sdtune::CalibControl calibControl;
 
-    // Top-right 6 Factory Preset Pills
+    // Top-right 6 Factory Preset Pills (short labels; full names in tooltips)
     std::array<juce::TextButton, sdtune::kNumFactoryPresets> presetButtons;
     int lastPresetIdx = 0;
     int lastObservedProgram = 0;
     std::atomic<bool> isApplyingPreset { false };
+
+    // Header range switch (14 / 24 semitones) for the piano roll
+    juce::TextButton range14Button { "14st" };
+    juce::TextButton range24Button { "24st" };
 
     // Sidebar Theme Controls
     juce::TextButton lightDarkButton { "LIGHT" };
@@ -158,8 +298,8 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> tuneMidiAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> tuneChordAttachment;
 
-    // Column 2: CORRECTION & MIX (7 knobs)
-    LabeledKnob tuneSpeedKnob, nuanceKnob, amountKnob, calibKnob;
+    // Column 2: CORRECTION & MIX (6 knobs)
+    LabeledKnob tuneSpeedKnob, nuanceKnob, amountKnob;
     LabeledKnob bypLevelKnob, bypPanKnob, masterVolKnob;
 
     // Column 3: TONE 1 (MAIN) (5 knobs + 1 toggle)
@@ -184,7 +324,7 @@ private:
     bool  lastT2Muted = true;
     bool  lastBypMuted = false;
 
-    // Power-saving idle state (60 Hz -> 2 Hz when silent > 1 s)
+    // Power-saving idle state (60 Hz -> 10 Hz when silent > 1 s)
     bool              isSilentIdle = false;
     std::atomic<bool> isSilentIdleAtomic { false };
     std::atomic<bool> paramsDirty { false };

@@ -94,36 +94,58 @@ public:
     RetroLookAndFeel()
     {
         heavyTypeface = juce::Typeface::createSystemTypefaceFor(
-            BinaryData::EncodeSansExpandedBlack_ttf,
-            BinaryData::EncodeSansExpandedBlack_ttfSize);
+            BinaryData::ChakraPetchBold_ttf,
+            BinaryData::ChakraPetchBold_ttfSize);
         numericTypeface = juce::Typeface::createSystemTypefaceFor(
             BinaryData::ChakraPetchSemiBold_ttf,
             BinaryData::ChakraPetchSemiBold_ttfSize);
+        mediumTypeface = juce::Typeface::createSystemTypefaceFor(
+            BinaryData::ChakraPetchMedium_ttf,
+            BinaryData::ChakraPetchMedium_ttfSize);
         setTheme(ThemeId::LightOrange);
     }
+
+    // Base design size is 960x600. All heights passed to the font getters below
+    // are base sizes; they are scaled by the UI scale set from the editor
+    // (s = min(W / 960, H / 600)).
+    void setUiScale(float newScale) noexcept
+    {
+        uiScale = juce::jlimit(0.5f, 3.0f, newScale);
+    }
+
+    float getUiScale() const noexcept { return uiScale; }
 
     juce::FontOptions getHeavyFontOptions(float height) const
     {
         if (heavyTypeface != nullptr)
-            return juce::FontOptions(heavyTypeface).withHeight(height);
-        return juce::FontOptions(height, juce::Font::bold);
+            return juce::FontOptions(heavyTypeface).withHeight(height * uiScale);
+        return juce::FontOptions(height * uiScale, juce::Font::bold);
     }
 
     juce::FontOptions getNumericFontOptions(float height) const
     {
         if (numericTypeface != nullptr)
-            return juce::FontOptions(numericTypeface).withHeight(height);
-        return juce::FontOptions(height, juce::Font::bold);
+            return juce::FontOptions(numericTypeface).withHeight(height * uiScale);
+        return juce::FontOptions(height * uiScale, juce::Font::bold);
+    }
+
+    juce::FontOptions getMediumFontOptions(float height) const
+    {
+        if (mediumTypeface != nullptr)
+            return juce::FontOptions(mediumTypeface).withHeight(height * uiScale);
+        return juce::FontOptions(height * uiScale, juce::Font::plain);
     }
 
     juce::Font getLabelFont(juce::Label& label) override
     {
         if (dynamic_cast<juce::Slider*>(label.getParentComponent()) != nullptr)
         {
-            const float h = juce::jmax(10.5f, static_cast<float>(label.getHeight()) * 0.85f);
-            return juce::Font(getNumericFontOptions(h));
+            // Knob value boxes: Chakra Petch Medium 12.0 px (base size)
+            return juce::Font(getMediumFontOptions(12.0f));
         }
-        return juce::LookAndFeel_V4::getLabelFont(label);
+        // Any other label: Medium, at least 11.5 px (base size)
+        const float baseH = static_cast<float>(label.getHeight()) / juce::jmax(0.5f, uiScale);
+        return juce::Font(getMediumFontOptions(juce::jmax(11.5f, baseH * 0.85f)));
     }
 
     juce::Font getPopupMenuFont() override
@@ -322,6 +344,7 @@ public:
         const bool isOn       = button.getToggleState();
         const bool onSidebar  = static_cast<bool>(button.getProperties().getWithDefault("onSidebar", false));
         const bool isBlackKey = static_cast<bool>(button.getProperties().getWithDefault("pianoBlackKey", false));
+        const bool isPianoKey = static_cast<bool>(button.getProperties().getWithDefault("pianoKey", false));
         const bool isDimmed   = static_cast<bool>(button.getProperties().getWithDefault("moduleBypassed", false));
 
         if (onSidebar)
@@ -333,14 +356,22 @@ public:
         else
             g.setColour(isOn ? palette.textInverted : palette.textMain);
 
-        const float fontSize = juce::jlimit(7.5f, 10.5f, static_cast<float>(button.getHeight()) * 0.50f);
-        g.setFont(getHeavyFontOptions(fontSize));
-        g.drawFittedText(button.getButtonText(), button.getLocalBounds().reduced(2, 0), juce::Justification::centred, 1, 0.72f);
+        // Buttons / section labels: SemiBold 12.5 px (base). Piano key names: Medium 12.0 px.
+        // No text below 11.5 px (base size); the size is capped so it fits the button height.
+        // Horizontal squeeze is limited to 0.88 (no crushed text).
+        const float maxBase = static_cast<float>(button.getHeight()) * 0.70f / juce::jmax(0.5f, uiScale);
+        if (isPianoKey)
+            g.setFont(getMediumFontOptions(juce::jlimit(11.5f, 12.0f, juce::jmax(11.5f, maxBase))));
+        else
+            g.setFont(getNumericFontOptions(juce::jlimit(11.5f, 12.5f, juce::jmax(11.5f, maxBase))));
+        g.drawFittedText(button.getButtonText(), button.getLocalBounds().reduced(2, 0), juce::Justification::centred, 1, 0.88f);
     }
 
 private:
     juce::Typeface::Ptr heavyTypeface;
     juce::Typeface::Ptr numericTypeface;
+    juce::Typeface::Ptr mediumTypeface;
+    float uiScale = 1.0f;
     ThemeId theme = ThemeId::LightOrange;
     ColorPalette palette {};
 };
