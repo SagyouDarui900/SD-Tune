@@ -404,7 +404,7 @@ private:
         geo.meterBox = juce::Rectangle<float>(0.0f, 26.0f * s, detuneW,
                                               heightF - 26.0f * s - readoutH - bottomPad);
         geo.barW = 14.0f * s;
-        geo.barX = 22.0f * s;
+        geo.barX = 24.0f * s; // 4 px gap between the side labels (right edge 20*s) and the bar
         geo.centerY = geo.meterBox.getCentreY();
         geo.halfBarH = geo.meterBox.getHeight() * 0.5f;
         geo.readoutRect = juce::Rectangle<float>(0.0f, heightF - readoutH - bottomPad,
@@ -594,14 +594,15 @@ private:
             const float heightF = static_cast<float>(heightI);
             g.fillAll(pal.baseBg);
 
-            // Header pill "DET"
+            // Header pill "DETUNE" (44.1 px at 11.5 px SemiBold, fits the 48 px
+            // meter column without widening it)
             const float badgeH = 16.0f * ps;
             const auto badgeRect = juce::Rectangle<float>(0.0f, 0.0f, pDetuneW, badgeH);
             g.setColour(pal.headerBandBg);
             g.fillRoundedRectangle(badgeRect, badgeH * 0.5f);
             g.setColour(pal.textInverted);
             g.setFont(lookAndFeel.getNumericFontOptions(11.5f * rs));
-            g.drawFittedText("DET", badgeRect.toNearestInt(), juce::Justification::centred, 1, 0.88f);
+            g.drawFittedText("DETUNE", badgeRect.toNearestInt(), juce::Justification::centred, 1, 0.88f);
 
             const auto geo = getDetuneGeometry(pDetuneW, heightF, ps);
 
@@ -611,7 +612,8 @@ private:
             g.setColour(pal.borderLine);
             g.drawRect(geo.barX, geo.meterBox.getY(), geo.barW, geo.meterBox.getHeight(), 1.0f * rs);
 
-            // Side scale labels (+50 / 0 / -50)
+            // Side scale labels (+50 / 0 / -50). The labels end 4 px left of
+            // the bar (label width 20 px, bar starts at 24 px).
             g.setColour(pal.textMain);
             g.setFont(lookAndFeel.getMediumFontOptions(11.5f * rs));
             const float labelW = 20.0f * ps;

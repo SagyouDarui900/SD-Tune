@@ -330,7 +330,9 @@ public:
         {
             g.setColour(shouldDrawButtonAsDown ? palette.headerBandBg : palette.mainAccent);
             g.fillRoundedRectangle(bounds, corner);
-            g.setColour(palette.mainAccent);
+            // Darker rim, mirroring the black-key ON treatment (bright rim on a
+            // darker fill): the white-key ON state now has a visible outline too
+            g.setColour(palette.mainAccent.darker(0.35f));
             g.drawRoundedRectangle(bounds, corner, 1.5f);
         }
         else

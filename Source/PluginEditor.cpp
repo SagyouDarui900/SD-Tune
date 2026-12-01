@@ -135,6 +135,8 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
             audioProcessor.updateHostDisplay(juce::AudioProcessor::ChangeDetails().withProgramChanged(true));
             for (int k = 0; k < sdtune::kNumFactoryPresets; ++k)
                 presetButtons[static_cast<size_t>(k)].setToggleState(k == i, juce::dontSendNotification);
+            // All factory presets use the chromatic scale mask
+            refreshScaleNameFromMask();
             isApplyingPreset.store(false, std::memory_order_release);
         };
         addAndMakeVisible(btn);
@@ -168,6 +170,10 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
         setupToggleButton(scaleNoteButtons[i], sdtune::kScaleParamIds[i], sdtune::kNoteNames[i],
                           kIsBlack[i], scaleNoteAttachments[i]);
         scaleNoteButtons[i].getProperties().set("pianoKey", true);
+        // Manual note toggle -> the scale no longer matches a preset.
+        // ButtonAttachment updates the button from the parameter with
+        // dontSendNotification, so preset application never fires this.
+        scaleNoteButtons[i].onClick = [this] { markScaleCustom(); };
     }
 
     scalePresetButton.setClickingTogglesState(false);
@@ -251,6 +257,7 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
 
     applyTheme();
     updateVisualStates();
+    refreshScaleNameFromMask(); // sync the header scale name with the actual mask (covers restored state)
     startTimerHz(60);
 }
 
@@ -341,7 +348,9 @@ SDTuneAudioProcessorEditor::HeaderLayout SDTuneAudioProcessorEditor::getHeaderLa
     int x = sidebarW + juce::roundToInt(8.0f * scaleX);
     layout.titleRect = { x, 0, juce::roundToInt(84.0f * scaleX), headerH };
     x = layout.titleRect.getRight() + juce::roundToInt(4.0f * scaleX);
-    layout.readoutRect = { x, 0, juce::roundToInt(56.0f * scaleX), headerH };
+    // Scale-name readout: 104 px (measured: the longest preset-only name,
+    // "MAJOR PENTATONIC", needs 100.3 px at 12 px Medium squeezed to 0.88)
+    layout.readoutRect = { x, 0, juce::roundToInt(104.0f * scaleX), headerH };
     x = layout.readoutRect.getRight() + juce::roundToInt(8.0f * scaleX);
 
     const int rangeW = juce::roundToInt(36.0f * scaleX);
@@ -350,18 +359,71 @@ SDTuneAudioProcessorEditor::HeaderLayout SDTuneAudioProcessorEditor::getHeaderLa
     layout.range24Rect = { x + rangeW + rangeGap, ctrlY, rangeW, ctrlH };
     x = layout.range24Rect.getRight() + juce::roundToInt(8.0f * scaleX);
 
-    const int calibW = juce::roundToInt(124.0f * scaleX);
-    const int calibX = getWidth() - calibW - juce::roundToInt(8.0f * scaleX);
-    layout.calibRect = { calibX, ctrlY, calibW, ctrlH };
-
+    // Preset pills take the remaining width up to the right edge (CALIB moved
+    // to the sidebar): pill width is ~77 px at base size, up from 63 px
     const int pillsX = x;
-    const int pillsW = calibX - juce::roundToInt(8.0f * scaleX) - pillsX;
+    const int pillsW = getWidth() - juce::roundToInt(8.0f * scaleX) - pillsX;
     const int pillGap = juce::roundToInt(4.0f * scaleX);
     const int pillW = (pillsW - pillGap * (sdtune::kNumFactoryPresets - 1)) / sdtune::kNumFactoryPresets;
     for (int i = 0; i < sdtune::kNumFactoryPresets; ++i)
         layout.presetRects[static_cast<size_t>(i)] = { pillsX + i * (pillW + pillGap), ctrlY, pillW, ctrlH };
 
     return layout;
+}
+
+juce::String SDTuneAudioProcessorEditor::getScalePresetShortName(int presetIdx)
+{
+    const int clamped = juce::jlimit(0, sdtune::kNumScalePresets - 1, presetIdx);
+    juce::String name (sdtune::kScalePresets[static_cast<size_t>(clamped)].name);
+    // "Chromatic (All On)" -> "Chromatic": drop a parenthetical suffix
+    const int parenPos = name.indexOf(" (");
+    if (parenPos >= 0)
+        name = name.substring(0, parenPos);
+    return name.toUpperCase();
+}
+
+juce::String SDTuneAudioProcessorEditor::getScaleNameText() const
+{
+    if (scaleNameIsCustom)
+        return "CUSTOM";
+    return juce::String(sdtune::kNoteNames[static_cast<size_t>(juce::jlimit(0, 11, lastScaleRootIdx))])
+        + " " + getScalePresetShortName(lastScalePresetIdx);
+}
+
+void SDTuneAudioProcessorEditor::markScaleCustom()
+{
+    if (! scaleNameIsCustom)
+    {
+        scaleNameIsCustom = true;
+        repaint(getHeaderLayout().readoutRect);
+    }
+}
+
+void SDTuneAudioProcessorEditor::refreshScaleNameFromMask()
+{
+    std::array<bool, 12> mask {};
+    for (size_t k = 0; k < 12; ++k)
+        if (auto* v = audioProcessor.getAPVTS().getRawParameterValue(sdtune::kScaleParamIds[k]))
+            mask[k] = (v->load() >= 0.5f);
+
+    for (int p = 0; p < sdtune::kNumScalePresets; ++p)
+    {
+        const int roots = sdtune::kScalePresets[static_cast<size_t>(p)].usesRoot ? 12 : 1;
+        for (int r = 0; r < roots; ++r)
+        {
+            if (sdtune::buildScaleMask(p, r) == mask)
+            {
+                lastScalePresetIdx = p;
+                lastScaleRootIdx = r;
+                scaleNameIsCustom = false;
+                repaint(getHeaderLayout().readoutRect);
+                return;
+            }
+        }
+    }
+
+    scaleNameIsCustom = true;
+    repaint(getHeaderLayout().readoutRect);
 }
 
 void SDTuneAudioProcessorEditor::showScalePresetMenu()
@@ -402,6 +464,13 @@ void SDTuneAudioProcessorEditor::showScalePresetMenu()
                                const int presetIdx = decoded / 16;
                                const int rootIdx   = decoded % 16;
                                safeThis->audioProcessor.applyScalePresetTransaction(presetIdx, rootIdx);
+                               // Record the applied scale preset for the header
+                               // readout (root is ignored by buildScaleMask for
+                               // presets with usesRoot == false)
+                               safeThis->lastScalePresetIdx = presetIdx;
+                               safeThis->lastScaleRootIdx = rootIdx;
+                               safeThis->scaleNameIsCustom = false;
+                               safeThis->repaint(safeThis->getHeaderLayout().readoutRect);
                            }
                        });
 }
@@ -553,6 +622,8 @@ void SDTuneAudioProcessorEditor::timerCallback()
         lastPresetIdx = curProg;
         for (int k = 0; k < sdtune::kNumFactoryPresets; ++k)
             presetButtons[static_cast<size_t>(k)].setToggleState(k == curProg, juce::dontSendNotification);
+        // Host-driven program change also resets the scale mask (chromatic)
+        refreshScaleNameFromMask();
     }
 
     const int curIdx = (isDarkTheme ? 1 : 0) + (isCyanTheme ? 2 : 0);
@@ -602,7 +673,8 @@ void SDTuneAudioProcessorEditor::timerCallback()
         lastTelePacket = pkt;
         repaint(0, 0, juce::roundToInt(static_cast<float>(kSidebarW) * static_cast<float>(getWidth())
                                        / static_cast<float>(kBaseWidth)), getHeight());
-        repaint(getHeaderLayout().readoutRect);
+        // The header readout shows the scale name now (no longer the detected
+        // pitch), so it is not repainted on telemetry changes
     }
 }
 
@@ -829,15 +901,15 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
     g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
     g.drawFittedText(badgeText, badgeRect.reduced(5.0f * scaleX, 0.0f).toNearestInt(), juce::Justification::centred, 1, 0.88f);
 
-    // Sidebar Micro-tag for PDC fixed latency
+    // Sidebar Micro-tag for PDC fixed latency (moved below the CALIB control)
     g.setColour(pal.textInverted);
     g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
     g.drawFittedText("16.0 ms PDC // ZERO-ALLOC",
-                     juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(210.0f * scaleY),
+                     juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(242.0f * scaleY),
                                           juce::roundToInt(sidebarW - 22.0f * scaleX), juce::roundToInt(12.0f * scaleY)),
                      juce::Justification::centredLeft, 1, 0.88f);
 
-    // 3. Inline header bar (26 px): title, realtime readout, range switch, presets, CALIB
+    // 3. Inline header bar (26 px): title, scale-name readout, range switch, presets
     const auto header = getHeaderLayout();
     g.setColour(pal.textMain);
     g.fillRect(sidebarW, headerH - 1.5f, static_cast<float>(getWidth()) - sidebarW, 1.5f);
@@ -845,9 +917,18 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
     g.setFont(lookAndFeel.getNumericFontOptions(12.5f));
     g.drawText("PITCH SCOPE", header.titleRect.toFloat(), juce::Justification::centredLeft, false);
 
-    g.setFont(lookAndFeel.getMediumFontOptions(12.0f));
-    g.drawText(formatDetectedPitchReadout(lastTelePacket), header.readoutRect.toFloat(),
-               juce::Justification::centredLeft, false);
+    // Header readout shows the current scale name (the detected pitch is
+    // already shown large in the sidebar). Long names fall back to the preset
+    // name only when they do not fit even squeezed to 0.88.
+    {
+        const juce::Font scaleFont (lookAndFeel.getMediumFontOptions(12.0f));
+        juce::String scaleText = getScaleNameText();
+        if (juce::GlyphArrangement::getStringWidth(scaleFont, scaleText) * 0.88f
+                > static_cast<float>(header.readoutRect.getWidth()))
+            scaleText = getScalePresetShortName(lastScalePresetIdx);
+        g.setFont(scaleFont);
+        g.drawFittedText(scaleText, header.readoutRect, juce::Justification::centredLeft, 1, 0.88f);
+    }
 
     // 4. Visualizer/Control Horizontal Divider & 4-Column Dividers
     g.setColour(pal.textMain);
@@ -909,15 +990,21 @@ void SDTuneAudioProcessorEditor::resized()
     const int headerH  = juce::roundToInt(static_cast<float>(kHeaderH) * scaleY);
     const int visH     = juce::roundToInt(static_cast<float>(kVisH) * scaleY);
 
-    // Inline header bar controls
+    // Inline header bar controls (CALIB lives in the sidebar now)
     {
         const auto header = getHeaderLayout();
         range14Button.setBounds(header.range14Rect);
         range24Button.setBounds(header.range24Rect);
         for (int i = 0; i < sdtune::kNumFactoryPresets; ++i)
             presetButtons[static_cast<size_t>(i)].setBounds(header.presetRects[static_cast<size_t>(i)]);
-        calibControl.setBounds(header.calibRect);
     }
+
+    // Sidebar CALIB control: below the TARGET NOTE readout and status badge,
+    // above the PDC micro-tag (y242)
+    calibControl.setBounds(juce::roundToInt(11.0f * scaleX),
+                           juce::roundToInt(216.0f * scaleY),
+                           sidebarW - juce::roundToInt(22.0f * scaleX),
+                           juce::roundToInt(20.0f * scaleY));
 
     // Piano roll canvas below the header bar
     visualizer.setBounds(sidebarW, headerH, getWidth() - sidebarW, visH - headerH);

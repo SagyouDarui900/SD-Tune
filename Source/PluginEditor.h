@@ -254,8 +254,9 @@ private:
     void applyTheme();
     void rebuildSidebarDecorPath();
 
-    // Inline header bar layout (26 px high, base size): title, realtime readout,
-    // range switch, 6 preset pills, CALIB control. Shared by paint() and resized().
+    // Inline header bar layout (26 px high, base size): title, scale-name
+    // readout, range switch, 6 preset pills. Shared by paint() and resized().
+    // (CALIB lives in the sidebar now, not in the header bar.)
     struct HeaderLayout
     {
         juce::Rectangle<int> titleRect;
@@ -263,9 +264,19 @@ private:
         juce::Rectangle<int> range14Rect;
         juce::Rectangle<int> range24Rect;
         std::array<juce::Rectangle<int>, sdtune::kNumFactoryPresets> presetRects;
-        juce::Rectangle<int> calibRect;
     };
     HeaderLayout getHeaderLayout() const;
+
+    // Header scale-name readout: last applied scale preset + root, or CUSTOM
+    // after a manual note-button toggle. Initial state is preset 0 (Chromatic)
+    // at root C, matching the processor default (all 12 notes on).
+    int lastScalePresetIdx = 0;
+    int lastScaleRootIdx = 0;
+    bool scaleNameIsCustom = false;
+    void markScaleCustom();
+    void refreshScaleNameFromMask();
+    juce::String getScaleNameText() const;
+    static juce::String getScalePresetShortName(int presetIdx);
 
     SDTuneAudioProcessor& audioProcessor;
     sdtune::RetroLookAndFeel lookAndFeel;
