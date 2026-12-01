@@ -30,7 +30,7 @@ It combines a classic intuitive workflow (12-note scale snap, MIDI absolute / ch
 
 - **UI & Real-Time Safety**
   - Lock-free zero-allocation audio processing (`juce::AbstractFifo` decimated `PitchPacket` at 8.0 ms intervals, fixed MIDI arrays).
-  - Aspect-ratio-locked `840 × 460 px` Y2K vector UI with 4 switchable themes (Light/Dark × Orange/Cyan), auto-scrolling mini keyboard, 160-point pitch trajectory scope (1.28 s), and bidirectional detune meter (−50 c … +50 c).
+  - Aspect-ratio-locked `960 × 600 px` Y2K vector UI with 4 switchable themes (Light/Dark × Orange/Cyan), auto-scrolling mini keyboard, 160-point pitch trajectory scope (1.28 s), and bidirectional detune meter (−50 c … +50 c).
 
 ---
 
@@ -127,5 +127,5 @@ sd-tune-vst3/
 ## Licenses
 
 - **Plugin source code:** MIT License — see [LICENSE](LICENSE)
-- **Embedded fonts** (`Encode Sans Expanded`, `Chakra Petch`): SIL Open Font License 1.1 — see `Resources/Fonts/OFL.txt` and `Resources/Fonts/ChakraPetch-OFL.txt`
+- **Embedded fonts** (`Chakra Petch`): SIL Open Font License 1.1 — see `Resources/Fonts/ChakraPetch-OFL.txt`
 - **JUCE 8:** subject to [JUCE licensing terms](https://juce.com/juce-8-licence/)

@@ -29,7 +29,7 @@ SD-Tune は、**C++20** と **JUCE 8** で実装した 64-bit **VST3** ピッチ
 
 - **リアルタイム安全性 & UI**
   - `processBlock()` 内ゼロアロケーション・ロックフリー実装（`juce::AbstractFifo` による 8.0 ms 間隔 `PitchPacket` 転送・固定長 MIDI 配列）。
-  - アスペクト比固定リサイズ対応 `840 × 460 px`、4テーマ切替（Light/Dark × Orange/Cyan）、自動スクロールミニ鍵盤、160点ピッチ軌跡スコープ（1.28 s）、デチューンメーター（−50 c〜+50 c）。
+  - アスペクト比固定リサイズ対応 `960 × 600 px`、4テーマ切替（Light/Dark × Orange/Cyan）、自動スクロールミニ鍵盤、160点ピッチ軌跡スコープ（1.28 s）、デチューンメーター（−50 c〜+50 c）。
 
 ---
 
@@ -121,5 +121,5 @@ sd-tune-vst3/
 ## ライセンス
 
 - **本体ソースコード:** MIT License — [LICENSE](LICENSE) 参照
-- **組み込みフォント**（`Encode Sans Expanded`, `Chakra Petch`）: SIL Open Font License 1.1 — `Resources/Fonts/OFL.txt` / `Resources/Fonts/ChakraPetch-OFL.txt` 参照
+- **組み込みフォント**（`Chakra Petch`）: SIL Open Font License 1.1 — `Resources/Fonts/ChakraPetch-OFL.txt` 参照
 - **JUCE 8:** [JUCE ライセンス条件](https://juce.com/juce-8-licence/) に準拠

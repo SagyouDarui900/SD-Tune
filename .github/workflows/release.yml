@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Release (Windows x64)
+    runs-on: windows-2022
+
+    steps:
+      # ------------------------------------------------------------------ #
+      # 1. Checkout with submodules (JUCE)
+      # ------------------------------------------------------------------ #
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # ------------------------------------------------------------------ #
+      # 2. Cache JUCE build artifacts so the submodule compiles faster
+      # ------------------------------------------------------------------ #
+      - name: Cache CMake build
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: cmake-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'JUCE/**/*.cmake') }}
+          restore-keys: |
+            cmake-${{ runner.os }}-
+
+      # ------------------------------------------------------------------ #
+      # 3. Configure (same generator as CI, proven on windows-2022)
+      # ------------------------------------------------------------------ #
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+
+      # ------------------------------------------------------------------ #
+      # 4. Build Release
+      # ------------------------------------------------------------------ #
+      - name: Build (Release)
+        run: |
+          cmake --build build --config Release -- /nr:false /m:1
+
+      # ------------------------------------------------------------------ #
+      # 5. Run unit tests via CTest
+      # ------------------------------------------------------------------ #
+      - name: Run tests
+        run: |
+          ctest --test-dir build -C Release --output-on-failure
+
+      # ------------------------------------------------------------------ #
+      # 6. Package the Windows VST3 as a zip
+      # ------------------------------------------------------------------ #
+      - name: Package VST3
+        shell: pwsh
+        run: |
+          $zip = "SD-Tune-${{ github.ref_name }}-win64-vst3.zip"
+          Compress-Archive -Path "build/SDTune_artefacts/Release/VST3/SD-Tune.vst3" -DestinationPath $zip
+          Get-Item $zip | Select-Object Name, Length
+
+      # ------------------------------------------------------------------ #
+      # 7. Create the GitHub Release with the zip attached
+      # ------------------------------------------------------------------ #
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $notes = @"
+          SD-Tune ${{ github.ref_name }} — YIN + PSOLA pitch correction & dual harmony VST3.
+
+          Windows 64-bit VST3. Unzip and copy SD-Tune.vst3 to your VST3 folder, then rescan in your DAW.
+          "@
+          $notes | Out-File -Encoding utf8 release-notes.md
+          gh release create "${{ github.ref_name }}" --title "SD-Tune ${{ github.ref_name }}" --notes-file release-notes.md "SD-Tune-${{ github.ref_name }}-win64-vst3.zip"
