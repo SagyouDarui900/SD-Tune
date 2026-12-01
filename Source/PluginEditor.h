@@ -238,6 +238,7 @@ private:
     };
 
     void timerCallback() override;
+    void checkReviewModeEntry();
     void parameterChanged(const juce::String& parameterID, float newValue) override;
     void mouseUp(const juce::MouseEvent& event) override;
 

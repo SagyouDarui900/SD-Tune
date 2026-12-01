@@ -307,9 +307,13 @@ public:
         {
             if (isOn)
             {
-                g.setColour(shouldDrawButtonAsDown ? palette.headerBandBg : palette.mainAccent);
+                // Darker accent fill with a bright accent rim: still reads as a
+                // black key, but distinct from both the white-key ON fill and
+                // the black-key OFF fill
+                g.setColour(shouldDrawButtonAsDown ? palette.headerBandBg
+                                                   : palette.mainAccent.darker(0.35f));
                 g.fillRoundedRectangle(bounds, corner);
-                g.setColour(palette.textMain);
+                g.setColour(palette.mainAccent);
                 g.drawRoundedRectangle(bounds, corner, 1.5f);
             }
             else

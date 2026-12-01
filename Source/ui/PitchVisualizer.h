@@ -28,8 +28,14 @@ inline juce::String formatMidiNoteName(int midiNote)
  *    corrected (2.5 px) trajectories, unvoiced gap breaks, smooth 1st-order auto-follow.
  *  - Right meter: 48 px vertical detune meter (-50c .. +50c).
  *  - The static background (keyboard, lane bands, grid, 0-cent dotted lines) is
- *    prerendered into opaque RGB images once and blitted with drawImageAt; it is
- *    rebuilt only on resize, theme change, scale-mask change or range change.
+ *    prerendered into opaque RGB images once and blitted with drawImage; it is
+ *    rebuilt only on resize, theme change, scale-mask change, range change or
+ *    render-scale change. The images are rendered at physical pixels
+ *    (logical size x the component's render scale factor) so the background
+ *    stays crisp when the host applies a content scale factor (e.g. 125%).
+ *  - The scope keeps a 30 s history ring (3750 packets at 8 ms). The display
+ *    window is the newest 160 packets; in review mode the window freezes and
+ *    the user scrolls through the history by dragging horizontally.
  *    The lane pattern repeats every 12 semitones, so one cached octave tile covers
  *    any view position by integer-pixel tiling. No parallax, shadows, blur,
  *    real-time gradients or multi-layer alpha.
@@ -38,6 +44,7 @@ class PitchVisualizer : public juce::Component
 {
 public:
     static constexpr int kScopePoints = 160;
+    static constexpr int kHistoryPoints = 3750; // 30 s of packets at 8 ms/packet
     static constexpr int kDefaultSpanSemitones = 14;
     static constexpr int kWideSpanSemitones = 24;
 
@@ -45,6 +52,9 @@ public:
         : processor(proc), lookAndFeel(laf)
     {
         history.fill({});
+        const uint32_t now = juce::Time::getMillisecondCounter();
+        lastPacketMs = now;
+        lastVoicedPacketMs = now;
         setOpaque(false);
     }
 
@@ -68,28 +78,56 @@ public:
 
     bool pushNewAudioData()
     {
-        bool receivedAny = false;
-        processor.getPitchFifo().drain([this, &receivedAny](const PitchPacket& pkt)
+        bool drainedAny = false;
+        bool drainedVoiced = false;
+        processor.getPitchFifo().drain([this, &drainedAny, &drainedVoiced](const PitchPacket& pkt)
         {
-            history[static_cast<size_t>(writeIdx)] = pkt;
-            writeIdx = (writeIdx + 1) % kScopePoints;
-            latestPacket = pkt;
-            receivedAny = true;
-
+            history[static_cast<size_t>(totalWritten % kHistoryPoints)] = pkt;
+            ++totalWritten;
+            drainedAny = true;
             if (pkt.voiced != 0)
+                drainedVoiced = true;
+
+            // In review mode the ring keeps recording, but the displayed window,
+            // the view range and the latest packet stay frozen.
+            if (! reviewMode)
             {
-                const float centerTarget = 0.5f * (pkt.pitchInMidi + pkt.pitchCorrected);
-                // Smooth auto-follow center note cleanly inside valid vocal range [36..96]
-                targetViewCenterMidi = juce::jlimit(36.0f, 96.0f, centerTarget);
+                windowEnd = totalWritten;
+                latestPacket = pkt;
+
+                if (pkt.voiced != 0)
+                {
+                    const float centerTarget = 0.5f * (pkt.pitchInMidi + pkt.pitchCorrected);
+                    // Smooth auto-follow center note cleanly inside valid vocal range [36..96]
+                    targetViewCenterMidi = juce::jlimit(36.0f, 96.0f, centerTarget);
+                }
             }
         });
 
-        // Smoothly glide piano view range toward active voice octave
-        const float viewDiff = targetViewCenterMidi - viewCenterMidi;
-        if (std::abs(viewDiff) > 0.02f)
+        if (drainedAny)
         {
-            viewCenterMidi += viewDiff * 0.18f;
-            receivedAny = true;
+            const uint32_t now = juce::Time::getMillisecondCounter();
+            lastPacketMs = now;
+            if (drainedVoiced)
+            {
+                lastVoicedPacketMs = now;
+                // Fresh voiced data re-arms automatic review entry after a manual exit
+                reviewAutoEntrySuppressed = false;
+            }
+        }
+
+        bool receivedAny = false;
+        if (! reviewMode)
+        {
+            // Smoothly glide piano view range toward active voice octave
+            const float viewDiff = targetViewCenterMidi - viewCenterMidi;
+            if (std::abs(viewDiff) > 0.02f)
+            {
+                viewCenterMidi += viewDiff * 0.18f;
+                receivedAny = true;
+            }
+            if (drainedAny)
+                receivedAny = true;
         }
 
         if (receivedAny)
@@ -99,6 +137,95 @@ public:
     }
 
     const PitchPacket& getLatestPacket() const noexcept { return latestPacket; }
+
+    int getHistoryCount() const noexcept
+    {
+        return static_cast<int>(std::min<int64_t>(totalWritten, kHistoryPoints));
+    }
+
+    uint32_t getLastPacketArrivalMs() const noexcept { return lastPacketMs; }
+    uint32_t getLastVoicedPacketMs() const noexcept { return lastVoicedPacketMs; }
+    bool isReviewMode() const noexcept { return reviewMode; }
+    bool isReviewAutoEntrySuppressed() const noexcept { return reviewAutoEntrySuppressed; }
+
+    void enterReviewMode()
+    {
+        if (reviewMode)
+            return;
+        reviewMode = true;
+        windowEnd = totalWritten;
+        syncLatestPacketToWindowEnd();
+        repaint();
+    }
+
+    void exitReviewMode()
+    {
+        if (! reviewMode)
+            return;
+        reviewMode = false;
+        reviewAutoEntrySuppressed = true;
+        windowEnd = totalWritten;
+        syncLatestPacketToWindowEnd();
+        repaint();
+    }
+
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        dragLastX = e.position.x;
+        dragRemainder = 0.0f;
+        dragDistancePx = 0.0f;
+        reviewBadgePressed = reviewMode && getReviewBadgeRect().contains(e.position);
+    }
+
+    void mouseDrag(const juce::MouseEvent& e) override
+    {
+        const float dx = e.position.x - dragLastX;
+        dragLastX = e.position.x;
+        dragDistancePx += std::abs(dx);
+
+        if (reviewBadgePressed && dragDistancePx > 4.0f)
+            reviewBadgePressed = false;
+
+        dragRemainder += dx;
+        const int steps = juce::roundToInt(dragRemainder);
+        if (steps == 0)
+            return;
+        dragRemainder -= static_cast<float>(steps);
+
+        // Horizontal drag enters review mode (there must be older data to scroll to)
+        if (! reviewMode)
+        {
+            if (getHistoryCount() <= kScopePoints)
+                return;
+            enterReviewMode();
+        }
+
+        // Drag right -> newer data (window moves toward live); drag left -> older data
+        const int64_t lo = getMinWindowEnd();
+        const int64_t hi = totalWritten;
+        if (lo > hi)
+            return;
+        const int64_t newEnd = juce::jlimit<int64_t>(lo, hi, windowEnd + steps);
+        if (newEnd != windowEnd)
+        {
+            windowEnd = newEnd;
+            syncLatestPacketToWindowEnd();
+            repaint();
+        }
+    }
+
+    void mouseUp(const juce::MouseEvent& e) override
+    {
+        if (reviewBadgePressed && getReviewBadgeRect().contains(e.position))
+            exitReviewMode();
+        reviewBadgePressed = false;
+    }
+
+    void mouseDoubleClick(const juce::MouseEvent&) override
+    {
+        if (reviewMode)
+            exitReviewMode();
+    }
 
     void paint(juce::Graphics& g) override
     {
@@ -125,16 +252,22 @@ public:
 
         // 1. Static background: one cached octave tile, stacked by integer pixels.
         //    The tile covers midi [12k, 12k+12); its top edge is midi 12k+12.
+        //    The cached images are rendered at physical pixels, so they are drawn
+        //    into their logical rectangles (drawImage) instead of 1:1 (drawImageAt).
         const int octaveBase = 12 * static_cast<int>(std::floor(minMidi / 12.0f));
         const float tileTopY = midiToYPos(static_cast<float>(octaveBase + 12));
         int yStart = juce::roundToInt(tileTopY);
         while (yStart > 0)
             yStart -= tileHeightPx;
         for (int y = yStart; y < static_cast<int>(heightF); y += tileHeightPx)
-            g.drawImageAt(laneTile, 0, y);
+            g.drawImage(laneTile, juce::Rectangle<float>(0.0f, static_cast<float>(y),
+                                                          static_cast<float>(cacheTileW),
+                                                          static_cast<float>(tileHeightPx)));
 
         // 2. Static detune meter background
-        g.drawImageAt(detuneImage, juce::roundToInt(detuneX), 0);
+        g.drawImage(detuneImage, juce::Rectangle<float>(detuneX, 0.0f,
+                                                         static_cast<float>(cacheDetuneW),
+                                                         static_cast<float>(cacheHeight)));
 
         // 3. Divider between scope and detune meter (piano/scope divider is in the tile)
         g.setColour(pal.textMain);
@@ -196,6 +329,18 @@ public:
 
         // 7. Detune meter: dynamic fill bar + numeric readout
         paintDetuneDynamic(g, detuneX, pal, s);
+
+        // 8. REVIEW badge (review mode only): click it, or double-click the scope,
+        //    to return to the live view
+        if (reviewMode)
+        {
+            const auto badgeRect = getReviewBadgeRect();
+            g.setColour(pal.headerBandBg);
+            g.fillRoundedRectangle(badgeRect, badgeRect.getHeight() * 0.5f);
+            g.setColour(pal.textInverted);
+            g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
+            g.drawFittedText("REVIEW", badgeRect.toNearestInt(), juce::Justification::centred, 1, 0.88f);
+        }
     }
 
 private:
@@ -217,6 +362,31 @@ private:
         return static_cast<float>(getHeight()) - (midi - minMidi) * laneHeightQ;
     }
 
+    // Oldest allowed window end (exclusive): the window must stay inside the
+    // recorded history, i.e. windowEnd - kScopePoints >= oldest absolute index.
+    int64_t getMinWindowEnd() const noexcept
+    {
+        return (totalWritten - static_cast<int64_t>(getHistoryCount())) + kScopePoints;
+    }
+
+    void syncLatestPacketToWindowEnd() noexcept
+    {
+        if (windowEnd > 0 && windowEnd <= totalWritten)
+            latestPacket = history[static_cast<size_t>((windowEnd - 1) % kHistoryPoints)];
+    }
+
+    // REVIEW badge rect (top-right of the scope area, just below the header bar)
+    juce::Rectangle<float> getReviewBadgeRect() const noexcept
+    {
+        const float s = uiScale();
+        const float pianoW = 52.0f * s;
+        const float detuneW = 48.0f * s;
+        const float scopeW = std::max(40.0f, static_cast<float>(getWidth()) - pianoW - detuneW);
+        const float badgeW = 72.0f * s;
+        const float badgeH = 16.0f * s;
+        return { pianoW + scopeW - badgeW - 4.0f * s, 4.0f * s, badgeW, badgeH };
+    }
+
     struct DetuneGeometry
     {
         float barX = 0.0f, barW = 0.0f;
@@ -230,9 +400,9 @@ private:
     {
         DetuneGeometry geo;
         const float readoutH = 14.0f * s;
-        const float bottomPad = 3.0f * s;
-        geo.meterBox = juce::Rectangle<float>(0.0f, 20.0f * s, detuneW,
-                                              heightF - 20.0f * s - readoutH - bottomPad);
+        const float bottomPad = 8.0f * s;
+        geo.meterBox = juce::Rectangle<float>(0.0f, 26.0f * s, detuneW,
+                                              heightF - 26.0f * s - readoutH - bottomPad);
         geo.barW = 14.0f * s;
         geo.barX = 22.0f * s;
         geo.centerY = geo.meterBox.getCentreY();
@@ -261,6 +431,12 @@ private:
         const int tileH     = juce::roundToInt(12.0f * static_cast<float>(heightI)
                                                / static_cast<float>(spanSemitones));
         const int detuneWI  = juce::roundToInt(detuneW);
+        // Render scale: the host content scale factor arrives as an affine
+        // transform on the editor (AudioProcessorEditor::setScaleFactor), not
+        // via the global desktop scale factor (which is 1.0 in plug-ins), so
+        // read the effective scale from the transform chain instead.
+        const float renderScale = juce::jlimit(1.0f, 4.0f,
+            juce::Component::getApproximateScaleFactorForComponent(this));
         const auto& pal     = lookAndFeel.getCurrentPalette();
 
         if (tileW < 8 || tileH < 8 || detuneWI < 8 || heightI < 20)
@@ -274,6 +450,7 @@ private:
             && cacheTileW == tileW && cacheTileH == tileH
             && cacheDetuneW == detuneWI && cacheHeight == heightI
             && cacheSpan == spanSemitones && cacheScaleMask == scaleMask
+            && std::abs(cacheRenderScale - renderScale) < 1e-6f
             && paletteEquals(cachePalette, pal))
         {
             return;
@@ -288,6 +465,7 @@ private:
         cacheSpan = spanSemitones;
         cacheScaleMask = scaleMask;
         cachePalette = pal;
+        cacheRenderScale = renderScale;
 
         rebuildBackgroundCache(pianoW, scopeW, detuneW, s);
     }
@@ -296,12 +474,24 @@ private:
     // [12k, 12k+12) for any k; row i (top) is pitch class 11-i. Lane fills span
     // [i+0.5, i+1.5) * laneHeightQ, boundary lines sit at (i+0.5) * laneHeightQ,
     // 0-cent dotted lines at j * laneHeightQ. All colours are pre-blended to opaque.
+    // Renders the octave tile and the detune static image at physical pixels:
+    // all geometry is the logical geometry multiplied by the render scale
+    // (cacheRenderScale), so a 125% host scale factor renders the cache 1:1
+    // instead of upscaling a logical-resolution bitmap. laneHeightQ stays
+    // logical; the physical lane height is laneHq below.
     void rebuildBackgroundCache(float pianoW, float scopeW, float detuneW, float s)
     {
         const auto& pal = cachePalette;
-        const float laneHq = laneHeightQ;
-        const int tileW = cacheTileW;
-        const int tileH = cacheTileH;
+        const float rs = cacheRenderScale;
+        const float laneHq = laneHeightQ * rs;
+        const float pPianoW = pianoW * rs;
+        const float pDetuneW = detuneW * rs;
+        const float ps = s * rs;
+        const int tileW = juce::roundToInt(static_cast<float>(cacheTileW) * rs);
+        const int tileH = juce::roundToInt(static_cast<float>(cacheTileH) * rs);
+        const int detuneWI = juce::roundToInt(static_cast<float>(cacheDetuneW) * rs);
+        const int heightI = juce::roundToInt(static_cast<float>(cacheHeight) * rs);
+        juce::ignoreUnused(scopeW);
 
         laneTile = juce::Image(juce::Image::RGB, tileW, tileH, true);
         {
@@ -325,115 +515,120 @@ private:
                 if (yBot <= yTop)
                     continue;
 
-                // Mini piano column
+                // Mini piano column: black keys are 55% of the column width with a
+                // 1 px bright edge on the right so they read as keys, not stripes
                 if (black)
                 {
-                    const float bkW = pianoW * 0.60f;
+                    const float bkW = pPianoW * 0.55f;
                     g.setColour(pal.textMain);
                     g.fillRect(0.0f, yTop, bkW, yBot - yTop);
+                    g.setColour(pal.textInverted);
+                    g.fillRect(bkW - rs, yTop, rs, yBot - yTop);
                     g.setColour(pal.baseBg);
-                    g.fillRect(bkW, yTop, pianoW - bkW, yBot - yTop);
+                    g.fillRect(bkW, yTop, pPianoW - bkW, yBot - yTop);
                 }
                 else
                 {
                     g.setColour(pal.baseBg);
-                    g.fillRect(0.0f, yTop, pianoW, yBot - yTop);
+                    g.fillRect(0.0f, yTop, pPianoW, yBot - yTop);
                 }
 
                 if (allowed)
                 {
                     g.setColour(pal.subDecor);
-                    g.fillRect(pianoW - 8.0f * s, yTop + 0.5f, 8.0f * s,
-                               std::max(1.0f, (yBot - yTop) - 1.0f));
+                    g.fillRect(pPianoW - 8.0f * ps, yTop + 0.5f * rs, 8.0f * ps,
+                               std::max(1.0f * rs, (yBot - yTop) - 1.0f * rs));
                 }
 
                 // Scope column: black-key lane shading / allowed-scale guide band
                 if (black)
                 {
                     g.setColour(blackLaneFill);
-                    g.fillRect(pianoW, yTop, static_cast<float>(tileW) - pianoW, yBot - yTop);
+                    g.fillRect(pPianoW, yTop, static_cast<float>(tileW) - pPianoW, yBot - yTop);
                 }
                 else if (allowed)
                 {
                     g.setColour(scaleLaneFill);
-                    g.fillRect(pianoW, yTop, static_cast<float>(tileW) - pianoW, yBot - yTop);
+                    g.fillRect(pPianoW, yTop, static_cast<float>(tileW) - pPianoW, yBot - yTop);
                 }
             }
 
             // Semitone boundary lines: B-C (i=0) and E-F (i=7) are 1.5 px solid,
             // the rest are 1 px. They span piano + scope so both stay aligned.
+            // Thicknesses are logical px scaled by the render scale.
             for (int i = 0; i < 12; ++i)
             {
                 const float y = (static_cast<float>(i) + 0.5f) * laneHq;
                 if (i == 0 || i == 7)
                 {
                     g.setColour(pal.textMain);
-                    g.fillRect(0.0f, std::round(y) - 0.75f, static_cast<float>(tileW), 1.5f);
+                    g.fillRect(0.0f, std::round(y) - 0.75f * rs, static_cast<float>(tileW), 1.5f * rs);
                 }
                 else
                 {
                     g.setColour(pal.borderLine);
-                    g.drawHorizontalLine(static_cast<int>(std::round(y)), 0.0f,
-                                         static_cast<float>(tileW));
+                    g.fillRect(0.0f, std::round(y) - 0.5f * rs, static_cast<float>(tileW), 1.0f * rs);
                 }
             }
 
-            // Exact 0-cent center lines (dotted), one per lane, scope column only
-            const float dashPattern[2] = { 2.0f, 3.0f };
-            g.setColour(pal.subDecor);
+            // Exact 0-cent center lines (dotted), one per lane, scope column only.
+            // In the 24-semitone view the dotted grid is dense, so the dots are
+            // drawn at half alpha there; the 14-semitone view is unchanged.
+            const float dashPattern[2] = { 2.0f * rs, 3.0f * rs };
+            g.setColour(cacheSpan == kWideSpanSemitones ? pal.subDecor.withAlpha(0.5f) : pal.subDecor);
             for (int j = 0; j <= 12; ++j)
             {
                 const float y = static_cast<float>(j) * laneHq;
-                g.drawDashedLine(juce::Line<float>(pianoW, y, static_cast<float>(tileW), y),
+                g.drawDashedLine(juce::Line<float>(pPianoW, y, static_cast<float>(tileW), y),
                                  dashPattern, 2);
             }
 
             // Piano/scope divider
             g.setColour(pal.textMain);
-            g.fillRect(pianoW - 0.75f, 0.0f, 1.5f, static_cast<float>(tileH));
+            g.fillRect(pPianoW - 0.75f * rs, 0.0f, 1.5f * rs, static_cast<float>(tileH));
         }
 
-        detuneImage = juce::Image(juce::Image::RGB, cacheDetuneW, cacheHeight, true);
+        detuneImage = juce::Image(juce::Image::RGB, detuneWI, heightI, true);
         {
             juce::Graphics g(detuneImage);
-            const float heightF = static_cast<float>(cacheHeight);
+            const float heightF = static_cast<float>(heightI);
             g.fillAll(pal.baseBg);
 
             // Header pill "DET"
-            const float badgeH = 16.0f * s;
-            const auto badgeRect = juce::Rectangle<float>(0.0f, 0.0f, detuneW, badgeH);
+            const float badgeH = 16.0f * ps;
+            const auto badgeRect = juce::Rectangle<float>(0.0f, 0.0f, pDetuneW, badgeH);
             g.setColour(pal.headerBandBg);
             g.fillRoundedRectangle(badgeRect, badgeH * 0.5f);
             g.setColour(pal.textInverted);
-            g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
+            g.setFont(lookAndFeel.getNumericFontOptions(11.5f * rs));
             g.drawFittedText("DET", badgeRect.toNearestInt(), juce::Justification::centred, 1, 0.88f);
 
-            const auto geo = getDetuneGeometry(detuneW, heightF, s);
+            const auto geo = getDetuneGeometry(pDetuneW, heightF, ps);
 
             // Track background + outline
             g.setColour(pal.subDecor);
             g.fillRect(geo.barX, geo.meterBox.getY(), geo.barW, geo.meterBox.getHeight());
             g.setColour(pal.borderLine);
-            g.drawRect(geo.barX, geo.meterBox.getY(), geo.barW, geo.meterBox.getHeight(), 1.0f);
+            g.drawRect(geo.barX, geo.meterBox.getY(), geo.barW, geo.meterBox.getHeight(), 1.0f * rs);
 
             // Side scale labels (+50 / 0 / -50)
             g.setColour(pal.textMain);
-            g.setFont(lookAndFeel.getMediumFontOptions(11.5f));
-            const float labelW = 20.0f * s;
-            g.drawText("+50", juce::Rectangle<float>(0.0f, geo.meterBox.getY() - 3.0f * s,
-                                                     labelW, 10.0f * s),
+            g.setFont(lookAndFeel.getMediumFontOptions(11.5f * rs));
+            const float labelW = 20.0f * ps;
+            g.drawText("+50", juce::Rectangle<float>(0.0f, geo.meterBox.getY() - 3.0f * ps,
+                                                     labelW, 10.0f * ps),
                        juce::Justification::centredRight, false);
-            g.drawText("0", juce::Rectangle<float>(0.0f, geo.centerY - 5.0f * s,
-                                                   labelW, 10.0f * s),
+            g.drawText("0", juce::Rectangle<float>(0.0f, geo.centerY - 5.0f * ps,
+                                                   labelW, 10.0f * ps),
                        juce::Justification::centredRight, false);
-            g.drawText("-50", juce::Rectangle<float>(0.0f, geo.meterBox.getBottom() - 7.0f * s,
-                                                     labelW, 10.0f * s),
+            g.drawText("-50", juce::Rectangle<float>(0.0f, geo.meterBox.getBottom() - 7.0f * ps,
+                                                     labelW, 10.0f * ps),
                        juce::Justification::centredRight, false);
 
             // Bold 0-cent divider line
             g.setColour(pal.textMain);
-            g.fillRect(geo.barX - 2.0f * s, geo.centerY - 0.75f,
-                       geo.barW + 4.0f * s, 1.5f);
+            g.fillRect(geo.barX - 2.0f * ps, geo.centerY - 0.75f * rs,
+                       geo.barW + 4.0f * ps, 1.5f * rs);
         }
     }
 
@@ -450,10 +645,18 @@ private:
         bool prevVoiced = false;
         const float stepX = area.getWidth() / static_cast<float>(kScopePoints - 1);
 
+        // The window shows 160 packets ending at windowEnd (live: the newest
+        // packets; review: the frozen window). Indices before any recorded
+        // packet are unvoiced gaps.
         for (int i = 0; i < kScopePoints; ++i)
         {
-            const int idx = (writeIdx + i) % kScopePoints;
-            const auto& pkt = history[static_cast<size_t>(idx)];
+            const int64_t absIdx = windowEnd - kScopePoints + i;
+            if (absIdx < 0 || absIdx >= totalWritten)
+            {
+                prevVoiced = false;
+                continue;
+            }
+            const auto& pkt = history[static_cast<size_t>(absIdx % kHistoryPoints)];
             if (pkt.voiced == 0)
             {
                 prevVoiced = false;
@@ -535,9 +738,29 @@ private:
     SDTuneAudioProcessor& processor;
     RetroLookAndFeel& lookAndFeel;
 
-    std::array<PitchPacket, kScopePoints> history {};
-    int writeIdx = 0;
+    // 30 s history ring (3750 packets at 8 ms). totalWritten counts every packet
+    // ever drained; ring slot = absolute index % kHistoryPoints. The displayed
+    // window is 160 packets ending at windowEnd (exclusive): live mode follows
+    // totalWritten, review mode freezes windowEnd.
+    std::array<PitchPacket, kHistoryPoints> history {};
+    int64_t totalWritten = 0;
+    int64_t windowEnd = 0;
     PitchPacket latestPacket {};
+
+    // Review mode: entered when packets stop (500 ms), when no voiced packet
+    // arrives for 2000 ms, or when the user drags the scope. Exited by clicking
+    // the REVIEW badge or double-clicking the scope. A manual exit suppresses
+    // automatic re-entry until the next voiced packet arrives.
+    bool reviewMode = false;
+    bool reviewAutoEntrySuppressed = false;
+    uint32_t lastPacketMs = 0;
+    uint32_t lastVoicedPacketMs = 0;
+
+    // Scope drag state (review scroll: 1 px ~= 1 packet)
+    float dragLastX = 0.0f;
+    float dragRemainder = 0.0f;
+    float dragDistancePx = 0.0f;
+    bool reviewBadgePressed = false;
     std::array<bool, 12> scaleMask {
         true, true, true, true, true, true, true, true, true, true, true, true
     };
@@ -550,6 +773,7 @@ private:
     juce::Image laneTile;
     juce::Image detuneImage;
     int cacheTileW = 0, cacheTileH = 0, cacheDetuneW = 0, cacheHeight = 0;
+    float cacheRenderScale = 1.0f;
     int cacheSpan = 0;
     std::array<bool, 12> cacheScaleMask {};
     ColorPalette cachePalette {};

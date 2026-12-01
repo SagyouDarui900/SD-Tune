@@ -576,6 +576,7 @@ void SDTuneAudioProcessorEditor::timerCallback()
             isSilentIdleAtomic.store(true, std::memory_order_release);
             startTimerHz(10);
         }
+        checkReviewModeEntry();
         return;
     }
 
@@ -587,6 +588,7 @@ void SDTuneAudioProcessorEditor::timerCallback()
     }
 
     visualizer.pushNewAudioData();
+    checkReviewModeEntry();
 
     const auto pkt = audioProcessor.getLatestTelemetryPacket();
     const bool teleChanged =
@@ -602,6 +604,18 @@ void SDTuneAudioProcessorEditor::timerCallback()
                                        / static_cast<float>(kBaseWidth)), getHeight());
         repaint(getHeaderLayout().readoutRect);
     }
+}
+
+void SDTuneAudioProcessorEditor::checkReviewModeEntry()
+{
+    if (visualizer.isReviewMode() || visualizer.isReviewAutoEntrySuppressed()
+        || visualizer.getHistoryCount() <= sdtune::PitchVisualizer::kScopePoints)
+        return;
+
+    const uint32_t now = juce::Time::getMillisecondCounter();
+    if (now - visualizer.getLastPacketArrivalMs() >= 500
+        || now - visualizer.getLastVoicedPacketMs() >= 2000)
+        visualizer.enterReviewMode();
 }
 
 void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
@@ -634,19 +648,21 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
         }
     }
 
-    // Lower asymmetric Y2K Honeycomb Cluster (below status badge)
+    // Lower asymmetric Y2K Honeycomb Cluster (below status badge).
+    // Moved down so its bottom edge sits ~24 px above the theme buttons
+    // (button top 563 at base size; cluster bottom 539).
     struct HexSpec { float x; float y; float r; int style; };
     const HexSpec cluster[] = {
-        {  36.0f, 340.0f, 18.0f, 0 },
-        {  68.0f, 357.0f, 18.0f, 1 },
-        {  36.0f, 375.0f, 17.0f, 2 },
-        { 100.0f, 340.0f, 14.0f, 0 },
-        { 100.0f, 374.0f, 15.0f, 0 },
-        {  68.0f, 393.0f, 14.0f, 1 },
-        {  14.0f, 358.0f, 11.0f, 1 },
-        {  16.0f, 400.0f, 10.0f, 0 },
-        { 124.0f, 398.0f, 11.0f, 2 },
-        { 128.0f, 316.0f,  9.5f, 0 }
+        {  36.0f, 469.0f, 18.0f, 0 },
+        { 68.0f, 486.0f, 18.0f, 1 },
+        {  36.0f, 504.0f, 17.0f, 2 },
+        { 100.0f, 469.0f, 14.0f, 0 },
+        { 100.0f, 503.0f, 15.0f, 0 },
+        {  68.0f, 522.0f, 14.0f, 1 },
+        {  14.0f, 487.0f, 11.0f, 1 },
+        {  16.0f, 529.0f, 10.0f, 0 },
+        { 124.0f, 527.0f, 11.0f, 2 },
+        { 128.0f, 445.0f,  9.5f, 0 }
     };
 
     for (const auto& h : cluster)
@@ -681,10 +697,12 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
         sidebarDecorStrokePath.lineTo(134.0f * scaleX + off * 0.5f, 310.0f * scaleY + off);
         sidebarDecorStrokePath.lineTo(sbW - 20.0f * scaleX, 310.0f * scaleY + off);
 
-        sidebarDecorStrokePath.startNewSubPath(0.0f, 448.0f * scaleY - off);
-        sidebarDecorStrokePath.lineTo(84.0f * scaleX, 448.0f * scaleY - off);
-        sidebarDecorStrokePath.lineTo(104.0f * scaleX + off * 0.5f, 428.0f * scaleY - off);
-        sidebarDecorStrokePath.lineTo(sbW - 6.0f * scaleX, 428.0f * scaleY - off);
+        // Moved up from 448/428 so it sits above the lowered cluster instead
+        // of crossing through it
+        sidebarDecorStrokePath.startNewSubPath(0.0f, 420.0f * scaleY - off);
+        sidebarDecorStrokePath.lineTo(84.0f * scaleX, 420.0f * scaleY - off);
+        sidebarDecorStrokePath.lineTo(104.0f * scaleX + off * 0.5f, 400.0f * scaleY - off);
+        sidebarDecorStrokePath.lineTo(sbW - 6.0f * scaleX, 400.0f * scaleY - off);
     }
 }
 
@@ -721,7 +739,7 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
 
         // 4 vertical dots
         const float dotCx     = sidebarW - 13.0f * scaleX;
-        const float dotStartY = 338.0f * scaleY;
+        const float dotStartY = 467.0f * scaleY; // moved down with the honeycomb cluster
         const float dotDia    = 5.5f * scale;
         const float dotStep   = 10.0f * scaleY;
         for (int i = 0; i < 4; ++i)
@@ -960,7 +978,7 @@ void SDTuneAudioProcessorEditor::resized()
         const int whiteY = blackY + keyH + keyGap;
 
         const float wkW = static_cast<float>(innerW) / 7.0f;
-        const int   bkW = juce::roundToInt(wkW * 0.90f);
+        const int   bkW = juce::roundToInt(wkW * 0.70f); // black keys narrower than white keys
 
         // White keys indices in 12 notes: C=0, D=2, E=4, F=5, G=7, A=9, B=11
         static constexpr std::array<int, 7> kWhiteIndices = { 0, 2, 4, 5, 7, 9, 11 };
