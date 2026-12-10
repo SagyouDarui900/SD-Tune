@@ -802,6 +802,11 @@ void SDTuneAudioProcessor::setStateInformation(const void* data, int sizeInBytes
         currentProgramAtomic.store(progIdx, std::memory_order_relaxed);
 
         apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
+
+        // A/B slot state belongs to the previous session; reset it so the
+        // A/B button cannot switch back to a stale state after loading.
+        otherSlotState = juce::ValueTree();
+        slotBActive = false;
     }
 }
 
