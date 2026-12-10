@@ -177,6 +177,13 @@ private:
     juce::SmoothedValue<float> t2FineSmooth;
     juce::SmoothedValue<float> t2ShiftSmooth;
 
+    // Cached equal-power pan gains (M3): pure functions of the pan value;
+    // reused while the pan value is unchanged (e.g. when not smoothing).
+    // The sentinel 1000.0f is outside the clamped [-100, 100] pan range.
+    float cachedBypPan = 1000.0f, cachedBypPanL = 0.7071f, cachedBypPanR = 0.7071f;
+    float cachedT1Pan = 1000.0f, cachedT1PanL = 0.7071f, cachedT1PanR = 0.7071f;
+    float cachedT2Pan = 1000.0f, cachedT2PanL = 0.7071f, cachedT2PanR = 0.7071f;
+
     // DSP modules & streaming ring buffers (pre-allocated)
     sdtune::DcBlocker      dcBlocker;
     sdtune::PitchDetector  pitchDetector;

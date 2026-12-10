@@ -436,6 +436,33 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         inputRingL[wSlot] = dcL;
         inputRingR[wSlot] = dcR;
 
+        // Advance smoothed parameters (moved before the detector: the
+        // all-outputs-muted state must be known before YIN runs)
+        const float curTuneSpeed  = tuneSpeedSmooth.getNextValue();
+        const float curNuance     = nuanceSmooth.getNextValue();
+        const float curAmount     = amountSmooth.getNextValue();
+        const float curMasterGain = masterGainSmooth.getNextValue();
+
+        const float curBypGain    = bypGainSmooth.getNextValue();
+        const float curBypPan     = bypPanSmooth.getNextValue();
+        const float curT1Gain     = t1GainSmooth.getNextValue();
+        const float curT1Pan      = t1PanSmooth.getNextValue();
+        const float curT1Fine     = t1FineSmooth.getNextValue();
+        const float curT1Shift    = t1ShiftSmooth.getNextValue();
+        const float curT2Gain     = t2GainSmooth.getNextValue();
+        const float curT2Pan      = t2PanSmooth.getNextValue();
+        const float curT2Fine     = t2FineSmooth.getNextValue();
+        const float curT2Shift    = t2ShiftSmooth.getNextValue();
+
+        // M6: when every output (BYP/T1/T2) is at 0 and not smoothing, skip
+        // the YIN analysis. pushSample keeps feeding the detector rings, so
+        // detection resumes on fresh data as soon as any output is unmuted
+        // (no ~30 ms re-acquisition delay).
+        const bool allOutputsMuted = (curBypGain <= 0.0f && !bypGainSmooth.isSmoothing())
+                                  && (curT1Gain <= 0.0f && !t1GainSmooth.isSmoothing())
+                                  && (curT2Gain <= 0.0f && !t2GainSmooth.isSmoothing());
+        pitchDetector.setAnalysisEnabled(!allOutputsMuted);
+
         // Module 1: Streaming YIN & 3-Metric Voicing Detector
         const float xMono = 0.5f * (dcL + dcR);
         const bool hopTriggered = pitchDetector.pushSample(xMono, nWrite);
@@ -464,23 +491,6 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
             voicedBlend = std::min(1.0f, voicedBlend + crossfadeStepPerSample);
         else
             voicedBlend = std::max(0.0f, voicedBlend - crossfadeStepPerSample);
-
-        // Advance smoothed parameters
-        const float curTuneSpeed  = tuneSpeedSmooth.getNextValue();
-        const float curNuance     = nuanceSmooth.getNextValue();
-        const float curAmount     = amountSmooth.getNextValue();
-        const float curMasterGain = masterGainSmooth.getNextValue();
-
-        const float curBypGain    = bypGainSmooth.getNextValue();
-        const float curBypPan     = bypPanSmooth.getNextValue();
-        const float curT1Gain     = t1GainSmooth.getNextValue();
-        const float curT1Pan      = t1PanSmooth.getNextValue();
-        const float curT1Fine     = t1FineSmooth.getNextValue();
-        const float curT1Shift    = t1ShiftSmooth.getNextValue();
-        const float curT2Gain     = t2GainSmooth.getNextValue();
-        const float curT2Pan      = t2PanSmooth.getNextValue();
-        const float curT2Fine     = t2FineSmooth.getNextValue();
-        const float curT2Shift    = t2ShiftSmooth.getNextValue();
 
         const bool hasMidiNote    = (noteHistoryCount > 0);
         const int  latestMidiNote = hasMidiNote ? static_cast<int>(noteHistory[static_cast<size_t>(noteHistoryCount - 1)]) : 60;
@@ -550,13 +560,19 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         const float t2OutL = t2SynthL * voicedBlend;
         const float t2OutR = t2SynthR * voicedBlend;
 
-        // Equal-power stereo pan & summing
-        float bypPanL = 0.7071f, bypPanR = 0.7071f;
-        float t1PanL  = 0.7071f, t1PanR  = 0.7071f;
-        float t2PanL  = 0.7071f, t2PanR  = 0.7071f;
-        computeEqualPowerPan(curBypPan, bypPanL, bypPanR);
-        computeEqualPowerPan(curT1Pan,  t1PanL,  t1PanR);
-        computeEqualPowerPan(curT2Pan,  t2PanL,  t2PanR);
+        // Equal-power stereo pan & summing.
+        // M3: the pan gains are pure functions of the pan value; while the
+        // pan is unchanged (e.g. when the smoother has settled) the cached
+        // gains are reused instead of recomputing cos/sin per sample.
+        float bypPanL = 0.0f, bypPanR = 0.0f;
+        float t1PanL  = 0.0f, t1PanR  = 0.0f;
+        float t2PanL  = 0.0f, t2PanR  = 0.0f;
+        if (curBypPan == cachedBypPan) { bypPanL = cachedBypPanL; bypPanR = cachedBypPanR; }
+        else { computeEqualPowerPan(curBypPan, bypPanL, bypPanR); cachedBypPan = curBypPan; cachedBypPanL = bypPanL; cachedBypPanR = bypPanR; }
+        if (curT1Pan == cachedT1Pan) { t1PanL = cachedT1PanL; t1PanR = cachedT1PanR; }
+        else { computeEqualPowerPan(curT1Pan, t1PanL, t1PanR); cachedT1Pan = curT1Pan; cachedT1PanL = t1PanL; cachedT1PanR = t1PanR; }
+        if (curT2Pan == cachedT2Pan) { t2PanL = cachedT2PanL; t2PanR = cachedT2PanR; }
+        else { computeEqualPowerPan(curT2Pan, t2PanL, t2PanR); cachedT2Pan = curT2Pan; cachedT2PanL = t2PanL; cachedT2PanR = t2PanR; }
 
         float mixL = dryRefL * curBypGain * bypPanL
                    + t1OutL  * curT1Gain  * t1PanL
