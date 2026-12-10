@@ -304,7 +304,8 @@ void testEqualPowerPanLimiterAndMonoFallback()
 void testStateAndPresetsAndScaleTransaction()
 {
     SDTuneAudioProcessor proc1;
-    proc1.setSavedThemeId(3);
+    // Theme selection was removed (Light/Orange is now fixed), so there is
+    // no saved theme id to set or restore here.
     proc1.setCurrentProgram(4);
     CHECK(std::abs(proc1.getAPVTS().getRawParameterValue("t2_pan")->load() - 20.0f) < 0.01f);
     CHECK(static_cast<int>(std::lround(proc1.getAPVTS().getRawParameterValue("t2_trans")->load())) == 4);
@@ -319,7 +320,6 @@ void testStateAndPresetsAndScaleTransaction()
 
     SDTuneAudioProcessor proc2;
     proc2.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
-    CHECK(proc2.getSavedThemeId() == 3);
     CHECK(proc2.getCurrentProgram() == 4);
     CHECK(std::abs(proc2.getAPVTS().getRawParameterValue("t2_shift")->load() - 1.5f) < 0.01f);
     CHECK(proc2.getAPVTS().getRawParameterValue("scale_e")->load() >= 0.5f);

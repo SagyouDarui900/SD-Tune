@@ -26,9 +26,8 @@ juce_add_plugin(SDTune
 
 juce_add_binary_data(SDTune_Assets
     SOURCES
-        Resources/Fonts/ChakraPetch-Bold.ttf
-        Resources/Fonts/ChakraPetch-Medium.ttf
-        Resources/Fonts/ChakraPetch-SemiBold.ttf
+        Resources/Fonts/Audiowide-Regular.ttf
+        Resources/Fonts/ShareTechMono-Regular.ttf
 )
 
 target_sources(SDTune PRIVATE

@@ -125,7 +125,7 @@ public:
     {
         const auto& pal = lookAndFeel.getCurrentPalette();
         g.setColour(pal.textMain);
-        g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
+        g.setFont(lookAndFeel.displayFont(11.5f));
         g.drawText("CALIB", juce::Rectangle<float>(0.0f, 0.0f, static_cast<float>(getWidth()) * 0.42f,
                                                     static_cast<float>(getHeight())),
                    juce::Justification::centredLeft, false);
@@ -133,7 +133,7 @@ public:
 
     void resized() override
     {
-        valueLabel.setFont(lookAndFeel.getMediumFontOptions(12.0f));
+        valueLabel.setFont(lookAndFeel.monoFont(12.0f));
         const int labelX = juce::roundToInt(static_cast<float>(getWidth()) * 0.42f);
         valueLabel.setBounds(labelX, 0, getWidth() - labelX, getHeight());
     }
@@ -241,6 +241,8 @@ private:
     void checkReviewModeEntry();
     void parameterChanged(const juce::String& parameterID, float newValue) override;
     void mouseUp(const juce::MouseEvent& event) override;
+    void mouseDown(const juce::MouseEvent& event) override;
+    void showAbMenu();
 
     void setupKnob(LabeledKnob& knob, const juce::String& paramId, const juce::String& name,
                    bool bipolar,
@@ -251,8 +253,9 @@ private:
 
     void showScalePresetMenu();
     void updateVisualStates();
-    void applyTheme();
+    void applyFixedPalette();
     void rebuildSidebarDecorPath();
+    void rebuildDeckDecorPath();
 
     // Inline header bar layout (26 px high, base size): title, scale-name
     // readout, range switch, 6 preset pills. Shared by paint() and resized().
@@ -263,6 +266,7 @@ private:
         juce::Rectangle<int> readoutRect;
         juce::Rectangle<int> range14Rect;
         juce::Rectangle<int> range24Rect;
+        juce::Rectangle<int> abRect;
         std::array<juce::Rectangle<int>, sdtune::kNumFactoryPresets> presetRects;
     };
     HeaderLayout getHeaderLayout() const;
@@ -293,11 +297,8 @@ private:
     juce::TextButton range14Button { "14st" };
     juce::TextButton range24Button { "24st" };
 
-    // Sidebar Theme Controls
-    juce::TextButton lightDarkButton { "LIGHT" };
-    juce::TextButton colorThemeButton { "ORG" };
-    bool isDarkTheme = false;
-    bool isCyanTheme = false;
+    // Header A/B compare slot button (right-click copies the current slot)
+    juce::TextButton abBtn { "A" };
 
     // Column 1: SCALE & TUNE TO
     std::array<juce::TextButton, 12> scaleNoteButtons;
@@ -328,6 +329,11 @@ private:
     juce::Path sidebarDecorStrokePath;
     juce::Path sidebarDecorFillPath;
     juce::Path sidebarDecorSubFillPath;
+    juce::Path sidebarDecorSubStrokePath;
+
+    // Cached Zone C deck bus-line decor (rebuilt in resized(), drawn in paint())
+    juce::Path deckBusStrokePath;
+    juce::Path deckBusViaPath;
 
     // Cached telemetry for sidebar repaint checks
     sdtune::PitchPacket lastTelePacket {};
@@ -349,7 +355,7 @@ private:
     // value changes (see getDetectedPitchReadoutCached /
     // getTargetNoteReadoutCached).
     juce::String cachedDetectedPitchStr { "--- --c" };
-    juce::String cachedTargetNoteStr { "--- (440Hz)" };
+    juce::String cachedTargetNoteStr { "--- (440 Hz)" };
     int cachedDetectedVoiced = -1;
     int cachedDetectedNote = 0;
     int cachedDetectedCents = 0;
@@ -363,7 +369,6 @@ private:
     int sidebarCacheW = 0;
     int sidebarCacheH = 0;
     float sidebarCacheRenderScale = 0.0f;
-    int sidebarCacheTheme = -1;
 
     void ensureSidebarStaticImage();
     void rebuildSidebarStaticImage(float sidebarW, float scaleX, float scaleY, float renderScale);

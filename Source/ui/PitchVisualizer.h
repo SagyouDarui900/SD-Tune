@@ -227,6 +227,49 @@ public:
             exitReviewMode();
     }
 
+    void resized() override
+    {
+        rebuildCornerDecor();
+    }
+
+    // Zone D corner chamfers, cached on resize (see paint step 3b).
+    void rebuildCornerDecor()
+    {
+        cornerStrokePath.clear();
+        cornerViaPath.clear();
+
+        const float w = static_cast<float>(getWidth());
+        const float h = static_cast<float>(getHeight());
+        if (w < 40.0f || h < 20.0f)
+            return;
+
+        const float s = uiScale();
+        const float m = 2.0f * s;    // inset from the outer frame
+        const float leg = 10.0f * s; // chamfer leg (8-12 px)
+        const float viaR = 1.5f * s; // 3.0 px dia via, centred on the chamfer
+
+        // Top-left
+        cornerStrokePath.startNewSubPath(m, m + leg);
+        cornerStrokePath.lineTo(m + leg, m);
+        cornerViaPath.addEllipse(m + leg * 0.5f - viaR, m + leg * 0.5f - viaR,
+                                 viaR * 2.0f, viaR * 2.0f);
+        // Top-right
+        cornerStrokePath.startNewSubPath(w - m - leg, m);
+        cornerStrokePath.lineTo(w - m, m + leg);
+        cornerViaPath.addEllipse(w - m - leg * 0.5f - viaR, m + leg * 0.5f - viaR,
+                                 viaR * 2.0f, viaR * 2.0f);
+        // Bottom-left
+        cornerStrokePath.startNewSubPath(m, h - m - leg);
+        cornerStrokePath.lineTo(m + leg, h - m);
+        cornerViaPath.addEllipse(m + leg * 0.5f - viaR, h - m - leg * 0.5f - viaR,
+                                 viaR * 2.0f, viaR * 2.0f);
+        // Bottom-right
+        cornerStrokePath.startNewSubPath(w - m - leg, h - m);
+        cornerStrokePath.lineTo(w - m, h - m - leg);
+        cornerViaPath.addEllipse(w - m - leg * 0.5f - viaR, h - m - leg * 0.5f - viaR,
+                                 viaR * 2.0f, viaR * 2.0f);
+    }
+
     void paint(juce::Graphics& g) override
     {
         const auto& pal = lookAndFeel.getCurrentPalette();
@@ -273,6 +316,18 @@ public:
         g.setColour(pal.textMain);
         g.fillRect(detuneX - 0.75f, 0.0f, 1.5f, heightF);
 
+        // 3b. Zone D corner decor: 45-degree chamfer lines (8-12 px) + a
+        // 3.0 px via at each inner corner of the outer frame, cached in
+        // resized(). Drawn after the static background but before the
+        // C-note labels, trajectories and detune readout, so the decor never
+        // covers waveform or numeric content.
+        if (cornerStrokePath.isEmpty())
+            rebuildCornerDecor();
+        g.setColour(pal.borderLine);
+        g.strokePath(cornerStrokePath, juce::PathStrokeType(juce::jmax(1.0f, 1.0f * s)));
+        g.setColour(pal.mainAccent);
+        g.fillPath(cornerViaPath);
+
         // 4. C-note labels on the mini piano + active target row highlight
         const int noteLo = static_cast<int>(std::floor(minMidi));
         const int noteHi = static_cast<int>(std::ceil(maxMidi));
@@ -300,7 +355,7 @@ public:
 
             const float y = midiToYPos(static_cast<float>(note));
             g.setColour((note == activeTarget) ? pal.textInverted : pal.textMain);
-            g.setFont(lookAndFeel.getMediumFontOptions(12.0f));
+            g.setFont(lookAndFeel.monoFont(12.0f));
             g.drawText(formatMidiNoteName(note),
                        juce::Rectangle<float>(2.0f * s, y - laneHeightQ * 0.5f,
                                               pianoW - 10.0f * s, laneHeightQ),
@@ -338,7 +393,7 @@ public:
             g.setColour(pal.headerBandBg);
             g.fillRoundedRectangle(badgeRect, badgeRect.getHeight() * 0.5f);
             g.setColour(pal.textInverted);
-            g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
+            g.setFont(lookAndFeel.monoFont(11.5f));
             g.drawFittedText("REVIEW", badgeRect.toNearestInt(), juce::Justification::centred, 1, 0.88f);
         }
     }
@@ -601,7 +656,7 @@ private:
             g.setColour(pal.headerBandBg);
             g.fillRoundedRectangle(badgeRect, badgeH * 0.5f);
             g.setColour(pal.textInverted);
-            g.setFont(lookAndFeel.getNumericFontOptions(11.5f * rs));
+            g.setFont(lookAndFeel.monoFont(11.5f * rs));
             g.drawFittedText("DETUNE", badgeRect.toNearestInt(), juce::Justification::centred, 1, 0.88f);
 
             const auto geo = getDetuneGeometry(pDetuneW, heightF, ps);
@@ -615,7 +670,7 @@ private:
             // Side scale labels (+50 / 0 / -50). The labels end 4 px left of
             // the bar (label width 20 px, bar starts at 24 px).
             g.setColour(pal.textMain);
-            g.setFont(lookAndFeel.getMediumFontOptions(11.5f * rs));
+            g.setFont(lookAndFeel.monoFont(11.5f * rs));
             const float labelW = 20.0f * ps;
             g.drawText("+50", juce::Rectangle<float>(0.0f, geo.meterBox.getY() - 3.0f * ps,
                                                      labelW, 10.0f * ps),
@@ -730,7 +785,7 @@ private:
                + juce::String(juce::roundToInt(latestPacket.detuneCents)) + "c")
             : "---";
         g.setColour(pal.textMain);
-        g.setFont(lookAndFeel.getMediumFontOptions(12.0f));
+        g.setFont(lookAndFeel.monoFont(12.0f));
         g.drawText(centStr,
                    juce::Rectangle<float>(detuneX, geo.readoutRect.getY(),
                                           detuneW, geo.readoutRect.getHeight()),
@@ -786,6 +841,10 @@ private:
     juce::Path inputPath;
     juce::Path targetPath;
     juce::Path correctedPath;
+
+    // Zone D corner decor cache (rebuilt in resized())
+    juce::Path cornerStrokePath;
+    juce::Path cornerViaPath;
 };
 
 } // namespace sdtune

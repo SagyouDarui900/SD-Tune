@@ -78,6 +78,7 @@ public:
 
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -115,10 +116,11 @@ public:
         return pkt;
     }
 
-    int getSavedThemeId() const noexcept { return savedThemeIdAtomic.load(std::memory_order_relaxed); }
-    void setSavedThemeId(int themeId) noexcept { savedThemeIdAtomic.store(themeId, std::memory_order_relaxed); }
-
     void applyScalePresetTransaction(int presetIndex, int rootIndex);
+
+    void toggleAB();
+    void copyCurrentToOtherAB();
+    bool isSlotBActive() const noexcept { return slotBActive; }
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
@@ -229,7 +231,10 @@ private:
     std::atomic<int>   teleVoicedAtomic        { 0 };
     std::atomic<int>   teleTuneModeAtomic      { 0 };
 
-    std::atomic<int> savedThemeIdAtomic   { 0 };
+    // A/B slot comparison (no host automation notification on swap)
+    juce::ValueTree otherSlotState;
+    bool slotBActive = false;
+
     std::atomic<int> currentProgramAtomic { 0 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SDTuneAudioProcessor)

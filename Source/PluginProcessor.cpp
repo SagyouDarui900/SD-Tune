@@ -624,6 +624,60 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     isIdleSilentAtomic.store(silentSampleCounter >= silentThresholdSamples, std::memory_order_release);
 }
 
+// Host bypass: keep the 16.0 ms internal latency instead of passing the
+// signal through undelayed. The input is written to the same ring buffers
+// processBlock() uses, and the sample from nRef = totalSamplesWritten -
+// currentLatencySamples is output, so the delay stays aligned when the
+// host unbypasses. No pitch detection, PSOLA or limiting runs here.
+void SDTuneAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    juce::ScopedNoDenormals noDenormals;
+
+    const int numSamples        = buffer.getNumSamples();
+    const int numInputChannels  = getTotalNumInputChannels();
+    const int numOutputChannels = getTotalNumOutputChannels();
+
+    if (numSamples == 0)
+        return;
+
+    if (numOutputChannels < 2 || numInputChannels < 1)
+    {
+        buffer.clear();
+        return;
+    }
+
+    if (numInputChannels == 1)
+        buffer.copyFrom(1, 0, buffer, 0, 0, numSamples);
+
+    // Clamped so the delay never goes negative; 768 before prepareToPlay.
+    const int latency = std::max(0, currentLatencySamples);
+
+    float* chL = buffer.getWritePointer(0);
+    float* chR = buffer.getWritePointer(1);
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        // Non-finite samples are zeroed, as the SafetyLimiter does in processBlock().
+        float inL = chL[i];
+        float inR = chR[i];
+        if (!std::isfinite(inL)) inL = 0.0f;
+        if (!std::isfinite(inR)) inR = 0.0f;
+
+        const int64_t nWrite = totalSamplesWritten;
+        const int64_t nRef   = nWrite - static_cast<int64_t>(latency);
+        const size_t  wSlot  = static_cast<size_t>(nWrite & sdtune::PitchDetector::kInputRingMask);
+        const size_t  rSlot  = static_cast<size_t>(nRef & sdtune::PitchDetector::kInputRingMask);
+
+        inputRingL[wSlot] = inL;
+        inputRingR[wSlot] = inR;
+
+        chL[i] = inputRingL[rSlot];
+        chR[i] = inputRingR[rSlot];
+
+        ++totalSamplesWritten;
+    }
+}
+
 int SDTuneAudioProcessor::getNumPrograms()
 {
     return sdtune::kNumFactoryPresets;
@@ -701,6 +755,26 @@ void SDTuneAudioProcessor::applyScalePresetTransaction(int presetIndex, int root
     }
 }
 
+void SDTuneAudioProcessor::toggleAB()
+{
+    auto cur = apvts.copyState();
+    if (!otherSlotState.isValid())
+    {
+        otherSlotState = cur.createCopy();
+        slotBActive = true;
+        return;
+    }
+    auto next = otherSlotState.createCopy();
+    otherSlotState = cur.createCopy();
+    apvts.replaceState(next);
+    slotBActive = !slotBActive;
+}
+
+void SDTuneAudioProcessor::copyCurrentToOtherAB()
+{
+    otherSlotState = apvts.copyState().createCopy();
+}
+
 juce::AudioProcessorEditor* SDTuneAudioProcessor::createEditor()
 {
     return new SDTuneAudioProcessorEditor(*this);
@@ -712,7 +786,6 @@ void SDTuneAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
     std::unique_ptr<juce::XmlElement> xml(state.createXml());
     if (xml != nullptr)
     {
-        xml->setAttribute("uiTheme", savedThemeIdAtomic.load(std::memory_order_relaxed));
         xml->setAttribute("currentProgram", currentProgramAtomic.load(std::memory_order_relaxed));
         copyXmlToBinary(*xml, destData);
     }
@@ -723,9 +796,8 @@ void SDTuneAudioProcessor::setStateInformation(const void* data, int sizeInBytes
     std::unique_ptr<juce::XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
     if (xmlState != nullptr && xmlState->hasTagName(apvts.state.getType()))
     {
-        const int themeId = juce::jlimit(0, 3, xmlState->getIntAttribute("uiTheme", 0));
-        savedThemeIdAtomic.store(themeId, std::memory_order_relaxed);
-
+        // uiTheme from old sessions is ignored (theme selection was removed);
+        // it must not fail loading.
         const int progIdx = juce::jlimit(0, sdtune::kNumFactoryPresets - 1, xmlState->getIntAttribute("currentProgram", 0));
         currentProgramAtomic.store(progIdx, std::memory_order_relaxed);
 
