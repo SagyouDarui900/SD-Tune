@@ -18,6 +18,8 @@ public:
     static constexpr double kKneeWidthDb =  3.0;
     static constexpr double kAttackSec   =  0.00005; // 0.05 ms
     static constexpr double kReleaseSec  =  0.050;   // 50.0 ms
+    // Linear value of the knee start (-1.8 dBFS): 10^(-1.8/20).
+    static constexpr double kKneeStartLinear = 0.8128305161640993;
 
     void prepare(double sampleRate) noexcept
     {
@@ -38,23 +40,29 @@ public:
         if (!std::isfinite(right)) right = 0.0f;
 
         const double peak = static_cast<double>(std::max(std::abs(left), std::abs(right)));
-        const double peakDb = 20.0 * std::log10(std::max(peak, 1.0e-6));
 
         constexpr double halfKnee = kKneeWidthDb * 0.5;
         constexpr double kneeStart = kThresholdDb - halfKnee; // -1.8 dBFS
         constexpr double kneeEnd   = kThresholdDb + halfKnee; // +1.2 dBFS
 
         double targetGrDb = 0.0;
-        if (peakDb > kneeStart)
+        // M4: below the knee start the gain reduction is zero by definition,
+        // so the log10 is skipped unless the peak can reach the knee.
+        // Bit-identical to the previous computation.
+        if (peak > kKneeStartLinear)
         {
-            if (peakDb < kneeEnd)
+            const double peakDb = 20.0 * std::log10(std::max(peak, 1.0e-6));
+            if (peakDb > kneeStart)
             {
-                const double d = peakDb - kneeStart;
-                targetGrDb = (d * d) / (2.0 * kKneeWidthDb);
-            }
-            else
-            {
-                targetGrDb = peakDb - kThresholdDb;
+                if (peakDb < kneeEnd)
+                {
+                    const double d = peakDb - kneeStart;
+                    targetGrDb = (d * d) / (2.0 * kKneeWidthDb);
+                }
+                else
+                {
+                    targetGrDb = peakDb - kThresholdDb;
+                }
             }
         }
 

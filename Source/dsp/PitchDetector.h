@@ -52,6 +52,7 @@ public:
         hfMonoRing.assign(kInputRingSize, 0.0f);
         bpfMonoRing.assign(kInputRingSize, 0.0f);
         yinRing.assign(kYinRingSize, 0.0f);
+        yinScratch.assign(2 * kMaxYinLag, 0.0f);
         prepare(48000.0);
     }
 
@@ -92,6 +93,7 @@ public:
         lpf1800.reset();
         hpf4000.reset();
 
+        analysisEnabled = true;
         yinWriteCount = 0;
         decimCounter  = 0;
         hopCounter    = 0;
@@ -133,11 +135,28 @@ public:
         if (++hopCounter >= hopSamples)
         {
             hopCounter = 0;
-            analyzeFrame(nWrite);
-            return true;
+            // M6: when analysis is disabled (all outputs muted) the rings keep
+            // being fed, so detection resumes on fresh data when re-enabled.
+            if (analysisEnabled)
+            {
+                analyzeFrame(nWrite);
+                return true;
+            }
+            return false;
         }
         return false;
     }
+
+    // M6: disables only the YIN analysis; pushSample keeps feeding the rings
+    // (biquads + decimation), so no re-acquisition delay occurs on resume.
+    void setAnalysisEnabled(bool enabled) noexcept
+    {
+        if (!enabled && analysisEnabled)
+            hopCounter = 0;
+        analysisEnabled = enabled;
+    }
+
+    bool isAnalysisEnabled() const noexcept { return analysisEnabled; }
 
     const PitchFrameResult& getLastResult() const noexcept { return lastResult; }
     const std::vector<float>& getBpfRing() const noexcept { return bpfMonoRing; }
@@ -151,52 +170,53 @@ public:
 private:
     struct Biquad
     {
-        double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
-        double z1 = 0.0, z2 = 0.0;
+        // L1: float state/coefficients. The cutoffs (50 Hz, 1800 Hz, 4000 Hz)
+        // keep ample precision in float for a pitch-detector pre-filter.
+        float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+        float z1 = 0.0f, z2 = 0.0f;
 
-        void reset() noexcept { z1 = 0.0; z2 = 0.0; }
+        void reset() noexcept { z1 = 0.0f; z2 = 0.0f; }
 
         void setLowPass(double sr, double freqHz) noexcept
         {
-            constexpr double kPi = 3.14159265358979323846;
-            constexpr double kInvSqrt2 = 0.70710678118654752440;
-            const double w0 = 2.0 * kPi * std::min(freqHz, 0.45 * sr) / sr;
-            const double cosW0 = std::cos(w0);
-            const double alpha = std::sin(w0) * kInvSqrt2; // alpha = sin(w0)/(2*Q), Q=1/sqrt(2) -> sin(w0)/sqrt(2)
-            const double a0Inv = 1.0 / (1.0 + alpha);
+            constexpr float kPi = 3.14159265358979323846f;
+            constexpr float kInvSqrt2 = 0.70710678118654752440f;
+            const float w0 = 2.0f * kPi * std::min(static_cast<float>(freqHz), 0.45f * static_cast<float>(sr)) / static_cast<float>(sr);
+            const float cosW0 = std::cos(w0);
+            const float alpha = std::sin(w0) * kInvSqrt2; // alpha = sin(w0)/(2*Q), Q=1/sqrt(2) -> sin(w0)/sqrt(2)
+            const float a0Inv = 1.0f / (1.0f + alpha);
 
-            b0 = ((1.0 - cosW0) * 0.5) * a0Inv;
-            b1 =  (1.0 - cosW0)        * a0Inv;
+            b0 = ((1.0f - cosW0) * 0.5f) * a0Inv;
+            b1 =  (1.0f - cosW0)        * a0Inv;
             b2 = b0;
-            a1 = (-2.0 * cosW0)        * a0Inv;
-            a2 = (1.0 - alpha)         * a0Inv;
+            a1 = (-2.0f * cosW0)        * a0Inv;
+            a2 = (1.0f - alpha)         * a0Inv;
             reset();
         }
 
         void setHighPass(double sr, double freqHz) noexcept
         {
-            constexpr double kPi = 3.14159265358979323846;
-            constexpr double kInvSqrt2 = 0.70710678118654752440;
-            const double w0 = 2.0 * kPi * std::min(freqHz, 0.45 * sr) / sr;
-            const double cosW0 = std::cos(w0);
-            const double alpha = std::sin(w0) * kInvSqrt2;
-            const double a0Inv = 1.0 / (1.0 + alpha);
+            constexpr float kPi = 3.14159265358979323846f;
+            constexpr float kInvSqrt2 = 0.70710678118654752440f;
+            const float w0 = 2.0f * kPi * std::min(static_cast<float>(freqHz), 0.45f * static_cast<float>(sr)) / static_cast<float>(sr);
+            const float cosW0 = std::cos(w0);
+            const float alpha = std::sin(w0) * kInvSqrt2;
+            const float a0Inv = 1.0f / (1.0f + alpha);
 
-            b0 =  ((1.0 + cosW0) * 0.5) * a0Inv;
-            b1 = -(1.0 + cosW0)         * a0Inv;
+            b0 =  ((1.0f + cosW0) * 0.5f) * a0Inv;
+            b1 = -(1.0f + cosW0)         * a0Inv;
             b2 = b0;
-            a1 = (-2.0 * cosW0)         * a0Inv;
-            a2 = (1.0 - alpha)          * a0Inv;
+            a1 = (-2.0f * cosW0)         * a0Inv;
+            a2 = (1.0f - alpha)          * a0Inv;
             reset();
         }
 
         float process(float x) noexcept
         {
-            const double in = static_cast<double>(x);
-            const double y  = b0 * in + z1;
-            z1 = b1 * in - a1 * y + z2;
-            z2 = b2 * in - a2 * y;
-            return static_cast<float>(y);
+            const float y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            return y;
         }
     };
 
@@ -299,25 +319,51 @@ private:
             return;
         }
 
-        // 2. YIN Difference Function & CMNDF over latest 2 * W_det decimated samples
+        // 2. YIN Difference Function & CMNDF over latest 2 * W_det decimated samples.
+        // H1: the 2*W window is first copied to a linear scratch buffer so the
+        // difference function runs on contiguous data (no ring masking per
+        // sample). Accumulation is float with four independent partial sums,
+        // so the reduction can be vectorized without reassociation.
+        // The CMNDF values differ from the previous double accumulation only
+        // by float rounding (relative error ~1e-6); tau selection is unchanged
+        // except in razor-edge ties, which the pitch tests bound to 1.5 cents.
         const int64_t yStart = yinWriteCount - static_cast<int64_t>(2 * yinWindowLen);
         yinCmndf[0] = 1.0f;
 
-        double runningSum = 0.0;
+        const int scratchLen = yinWindowLen + maxLag;
+        for (int i = 0; i < scratchLen; ++i)
+            yinScratch[static_cast<size_t>(i)] = yinRing[static_cast<size_t>((yStart + i) & kYinRingMask)];
+
+        float runningSum = 0.0f;
         for (int tau = 1; tau <= maxLag; ++tau)
         {
-            double diffSum = 0.0;
-            for (int j = 0; j < yinWindowLen; ++j)
+            const float* p0 = yinScratch.data();
+            const float* p1 = yinScratch.data() + static_cast<size_t>(tau);
+
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            int j = 0;
+            const int jEnd4 = yinWindowLen & ~3;
+            for (; j < jEnd4; j += 4)
             {
-                const float a = yinRing[static_cast<size_t>((yStart + j) & kYinRingMask)];
-                const float b = yinRing[static_cast<size_t>((yStart + j + tau) & kYinRingMask)];
-                const float d = a - b;
-                diffSum += static_cast<double>(d * d);
+                const float d0 = p0[j]     - p1[j];
+                const float d1 = p0[j + 1] - p1[j + 1];
+                const float d2 = p0[j + 2] - p1[j + 2];
+                const float d3 = p0[j + 3] - p1[j + 3];
+                s0 += d0 * d0;
+                s1 += d1 * d1;
+                s2 += d2 * d2;
+                s3 += d3 * d3;
             }
+            for (; j < yinWindowLen; ++j)
+            {
+                const float d = p0[j] - p1[j];
+                s0 += d * d;
+            }
+            const float diffSum = (s0 + s1) + (s2 + s3);
             runningSum += diffSum;
 
-            yinCmndf[static_cast<size_t>(tau)] = (runningSum > 1.0e-12)
-                ? static_cast<float>(diffSum * static_cast<double>(tau) / runningSum)
+            yinCmndf[static_cast<size_t>(tau)] = (runningSum > 1.0e-12f)
+                ? diffSum * static_cast<float>(tau) / runningSum
                 : 1.0f;
         }
 
@@ -435,6 +481,7 @@ private:
     std::vector<float> hfMonoRing;
     std::vector<float> bpfMonoRing;
     std::vector<float> yinRing;
+    std::vector<float> yinScratch; // H1: linear copy of the 2*W YIN window (2 * kMaxYinLag)
 
     std::array<float, kMaxYinLag + 1> yinCmndf {};
 
@@ -442,6 +489,7 @@ private:
     Biquad lpf1800;
     Biquad hpf4000;
 
+    bool analysisEnabled = true; // M6: false skips analyzeFrame only; rings stay warm
     int64_t yinWriteCount = 0;
     int     decimCounter  = 0;
     int     hopCounter    = 0;

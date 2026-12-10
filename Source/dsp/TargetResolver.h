@@ -51,6 +51,7 @@ public:
         mCorePrev  = 69.0;
         mTrackPrev = 69.0;
         lastResult = { 69.0f, 69.0f, 69.0f, 0 };
+        targetCacheValid = false;
     }
 
     static uint8_t resolveActiveMode(bool tuneScale, bool tuneMidi, bool tuneChord, bool hasMidiNote) noexcept
@@ -130,23 +131,54 @@ public:
             return lastResult;
         }
 
-        const float mIn = hzToMidi(f0Hz, calibHz);
-
-        float mTarget = mIn;
-        switch (activeMode)
+        // M2: mIn / mTarget are pure functions of the inputs below, and f0Hz
+        // only changes per hop (2 ms). Cache them; the vibrato IIR below
+        // still runs per sample on the cached values.
+        float mIn = 0.0f;
+        float mTarget = 0.0f;
+        if (!targetCacheValid
+            || f0Hz != cachedF0Hz
+            || calibHz != cachedCalibHz
+            || activeMode != cachedActiveMode
+            || scaleMask != cachedScaleMask
+            || midiChordMask != cachedMidiChordMask
+            || hasMidiNote != cachedHasMidiNote
+            || latestMidiNote != cachedLatestMidiNote)
         {
-            case 2: // To MIDI (Monophonic last-note absolute pitch)
-                mTarget = static_cast<float>(latestMidiNote);
-                break;
-            case 3: // To MIDI + MIDI Chord (Pitch-class snap)
-                mTarget = snapToPitchClassMask(mIn, midiChordMask);
-                break;
-            case 1: // To Scale
-                mTarget = snapToPitchClassMask(mIn, scaleMask);
-                break;
-            default: // Thru
-                mTarget = mIn;
-                break;
+            mIn = hzToMidi(f0Hz, calibHz);
+
+            mTarget = mIn;
+            switch (activeMode)
+            {
+                case 2: // To MIDI (Monophonic last-note absolute pitch)
+                    mTarget = static_cast<float>(latestMidiNote);
+                    break;
+                case 3: // To MIDI + MIDI Chord (Pitch-class snap)
+                    mTarget = snapToPitchClassMask(mIn, midiChordMask);
+                    break;
+                case 1: // To Scale
+                    mTarget = snapToPitchClassMask(mIn, scaleMask);
+                    break;
+                default: // Thru
+                    mTarget = mIn;
+                    break;
+            }
+
+            cachedF0Hz = f0Hz;
+            cachedCalibHz = calibHz;
+            cachedActiveMode = activeMode;
+            cachedScaleMask = scaleMask;
+            cachedMidiChordMask = midiChordMask;
+            cachedHasMidiNote = hasMidiNote;
+            cachedLatestMidiNote = latestMidiNote;
+            cachedMIn = mIn;
+            cachedMTarget = mTarget;
+            targetCacheValid = true;
+        }
+        else
+        {
+            mIn = cachedMIn;
+            mTarget = cachedMTarget;
         }
 
         if (!hasValidPitchState)
@@ -200,6 +232,18 @@ private:
     bool   hasValidPitchState = false;
     double mCorePrev          = 69.0;
     double mTrackPrev         = 69.0;
+
+    // M2: cached mIn / mTarget (pure functions of the inputs below).
+    bool   targetCacheValid = false;
+    float  cachedF0Hz = 0.0f;
+    float  cachedCalibHz = 0.0f;
+    uint8_t cachedActiveMode = 0;
+    std::array<bool, 12> cachedScaleMask {};
+    std::array<bool, 12> cachedMidiChordMask {};
+    bool   cachedHasMidiNote = false;
+    int    cachedLatestMidiNote = 0;
+    float  cachedMIn = 69.0f;
+    float  cachedMTarget = 69.0f;
 
     TargetResolveResult lastResult {};
 };

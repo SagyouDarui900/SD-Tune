@@ -55,6 +55,8 @@ public:
         resetEpochState();
         nextSynthTime = 0.0;
         lastValidT0   = sampleRate / 220.0;
+        toutCacheValid = false;
+        cachedStepT0 = -1.0;
     }
 
     void resetEpochState() noexcept
@@ -108,21 +110,48 @@ public:
 
         const double T0 = lastValidT0;
 
-        // Target period T_out from m_voice & immediate Calib
-        const double safeCalib = std::clamp(static_cast<double>(calibHz), 430.0, 450.0);
-        const double fVoice = std::clamp(
-            safeCalib * std::pow(2.0, (static_cast<double>(targetVoiceMidi) - 69.0) / 12.0),
-            16.0, 6000.0);
-        const double Tout = sampleRate / fVoice;
+        // Target period T_out from m_voice & immediate Calib.
+        // M1: Tout / alphaFmt are pure functions of the inputs below, so they
+        // are cached and recomputed only when an input changes. In steady
+        // state (f0Hz changes only per hop, parameters settled) this removes
+        // the per-sample pow calls entirely.
+        double Tout = 0.0;
+        double alphaFmt = 0.0;
+        if (!toutCacheValid
+            || targetVoiceMidi != cachedTargetVoiceMidi
+            || calibHz != cachedCalibHz
+            || formantShiftSt != cachedFormantShiftSt
+            || presvOn != cachedPresvOn
+            || T0 != cachedT0)
+        {
+            const double safeCalib = std::clamp(static_cast<double>(calibHz), 430.0, 450.0);
+            const double fVoice = std::clamp(
+                safeCalib * std::pow(2.0, (static_cast<double>(targetVoiceMidi) - 69.0) / 12.0),
+                16.0, 6000.0);
+            Tout = sampleRate / fVoice;
+
+            const double shiftRatio = std::pow(2.0, static_cast<double>(formantShiftSt) / 12.0);
+            alphaFmt = presvOn ? shiftRatio : ((T0 / Tout) * shiftRatio);
+
+            cachedTout = Tout;
+            cachedAlphaFmt = alphaFmt;
+            cachedTargetVoiceMidi = targetVoiceMidi;
+            cachedCalibHz = calibHz;
+            cachedFormantShiftSt = formantShiftSt;
+            cachedPresvOn = presvOn;
+            cachedT0 = T0;
+            toutCacheValid = true;
+        }
+        else
+        {
+            Tout = cachedTout;
+            alphaFmt = cachedAlphaFmt;
+        }
 
         // Grain half-length H: clamp(round(min(T0, Tout)), H_min, H_max)
         // Ensures 2-grain overlap without destructive phase cancellation at +12 st and clean separation at -12 st
         const double desiredH = std::min(T0, Tout);
         const int H = std::clamp(static_cast<int>(std::round(desiredH)), hMin, hMax);
-
-        // Formant resampling ratio alpha_fmt
-        const double shiftRatio = std::pow(2.0, static_cast<double>(formantShiftSt) / 12.0);
-        const double alphaFmt = presvOn ? shiftRatio : ((T0 / Tout) * shiftRatio);
 
         // 1. Maintain native-rate EPOCH marks up to nWrite - 4
         if (voiced)
@@ -223,10 +252,19 @@ private:
         const int64_t minRingValid = nWrite - static_cast<int64_t>(PitchDetector::kInputRingSize) + 8;
         const int64_t maxSearchPos = nWrite - 4;
 
+        // L3: the step bounds are pure functions of T0; recompute only when
+        // T0 changes (f0Hz updates at most once per hop).
+        if (T0 != cachedStepT0)
+        {
+            cachedStepLo = static_cast<int64_t>(std::llround(0.80 * T0));
+            cachedStepHi = static_cast<int64_t>(std::llround(1.20 * T0));
+            cachedStepT0 = T0;
+        }
+
         if (!hasValidEpoch)
         {
-            int64_t sLo = nRef - static_cast<int64_t>(std::llround(1.20 * T0));
-            int64_t sHi = nRef - static_cast<int64_t>(std::llround(0.80 * T0));
+            int64_t sLo = nRef - cachedStepHi;
+            int64_t sHi = nRef - cachedStepLo;
             sLo = std::clamp(sLo, minRingValid, maxSearchPos);
             sHi = std::clamp(sHi, sLo, maxSearchPos);
 
@@ -236,8 +274,8 @@ private:
             nextSynthTime = static_cast<double>(p0);
         }
 
-        const int64_t minStep = std::max<int64_t>(4, static_cast<int64_t>(std::llround(0.80 * T0)));
-        const int64_t maxStep = std::max<int64_t>(minStep + 2, static_cast<int64_t>(std::llround(1.20 * T0)));
+        const int64_t minStep = std::max<int64_t>(4, cachedStepLo);
+        const int64_t maxStep = std::max<int64_t>(minStep + 2, cachedStepHi);
 
         int safety = 0;
         while (safety < 256)
@@ -255,38 +293,83 @@ private:
         }
     }
 
+    // L2: binary search over the monotonically increasing epochs (logical
+    // order oldest -> newest). Returns exactly what the previous
+    // newest-first linear scan returned: the closest epoch inside
+    // [minSafeEpoch, maxSafeEpoch], with the newer epoch winning a tie.
     int64_t findClosestEpoch(double targetTime, int64_t minSafeEpoch, int64_t maxSafeEpoch) const noexcept
     {
         if (epochCount <= 0)
             return std::clamp(static_cast<int64_t>(std::llround(targetTime)), minSafeEpoch, maxSafeEpoch);
 
+        // Physical slot for logical index i (0 = oldest, epochCount-1 = newest).
+        auto epochAt = [this](int i) noexcept -> int64_t
+        {
+            int p = epochWriteIdx - epochCount + i;
+            if (p < 0)
+                p += kEpochHistoryLen;
+            return epochs[static_cast<size_t>(p)];
+        };
+
+        // First logical index with epoch >= minSafeEpoch.
+        int lo = 0, hi = epochCount;
+        while (lo < hi)
+        {
+            const int mid = lo + (hi - lo) / 2;
+            if (epochAt(mid) < minSafeEpoch)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        const int firstInRange = lo;
+
+        // Last logical index with epoch <= maxSafeEpoch.
+        lo = 0; hi = epochCount;
+        while (lo < hi)
+        {
+            const int mid = lo + (hi - lo) / 2;
+            if (epochAt(mid) <= maxSafeEpoch)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        const int lastInRange = lo - 1;
+
+        if (firstInRange > lastInRange)
+            return std::clamp(getLatestEpoch(), minSafeEpoch, maxSafeEpoch);
+
+        // First logical index in range with epoch >= targetTime.
+        lo = firstInRange; hi = lastInRange + 1;
+        while (lo < hi)
+        {
+            const int mid = lo + (hi - lo) / 2;
+            if (static_cast<double>(epochAt(mid)) < targetTime)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+
+        // Candidates are lo (if in range) and lo-1 (if in range). The newer
+        // epoch wins a tie, so lo is taken first and only a strictly smaller
+        // distance replaces it.
         int64_t bestEpoch = -1;
         double bestDist = 1.0e18;
-
-        for (int i = 0; i < epochCount; ++i)
+        if (lo <= lastInRange)
         {
-            const int idx = (epochWriteIdx + kEpochHistoryLen - 1 - i) % kEpochHistoryLen;
-            const int64_t ep = epochs[static_cast<size_t>(idx)];
-            if (ep < minSafeEpoch || ep > maxSafeEpoch)
-                continue;
-
+            bestEpoch = epochAt(lo);
+            bestDist = std::abs(static_cast<double>(bestEpoch) - targetTime);
+        }
+        if (lo - 1 >= firstInRange)
+        {
+            const int64_t ep = epochAt(lo - 1);
             const double dist = std::abs(static_cast<double>(ep) - targetTime);
             if (dist < bestDist)
             {
                 bestDist = dist;
                 bestEpoch = ep;
             }
-            else if (static_cast<double>(ep) < targetTime - bestDist)
-            {
-                // Epochs are monotonically increasing; no need to search older entries
-                break;
-            }
         }
-
-        if (bestEpoch != -1)
-            return bestEpoch;
-
-        return std::clamp(getLatestEpoch(), minSafeEpoch, maxSafeEpoch);
+        return bestEpoch;
     }
 
     static float readCatmullRom(const std::vector<float>& ring, double pos) noexcept
@@ -308,6 +391,34 @@ private:
         return ((c0 * t + c1) * t + c2) * t + c3;
     }
 
+    // M5: Hann window table w(x) = 0.5 * (1 + cos(pi * x)), x in [-1, 1],
+    // 4096 intervals with linear interpolation (max error ~1.5e-7).
+    // Replaces a per-grain-sample cos call.
+    static const std::array<float, 4097>& hannTable() noexcept
+    {
+        static const std::array<float, 4097> table = []
+        {
+            std::array<float, 4097> t {};
+            constexpr float kPi = 3.14159265358979323846f;
+            for (int i = 0; i <= 4096; ++i)
+            {
+                const float x = -1.0f + 2.0f * static_cast<float>(i) / 4096.0f;
+                t[static_cast<size_t>(i)] = 0.5f * (1.0f + std::cos(kPi * x));
+            }
+            return t;
+        }();
+        return table;
+    }
+
+    static float hannWindow(float x) noexcept
+    {
+        const float f = (x + 1.0f) * 2048.0f;
+        const int i = std::clamp(static_cast<int>(f), 0, 4095);
+        const float frac = f - static_cast<float>(i);
+        const auto& t = hannTable();
+        return t[static_cast<size_t>(i)] * (1.0f - frac) + t[static_cast<size_t>(i + 1)] * frac;
+    }
+
     void synthesizeGrain(int64_t nRef,
                          int64_t epochPk,
                          double synthCenter,
@@ -316,7 +427,6 @@ private:
                          const std::vector<float>& inRingL,
                          const std::vector<float>& inRingR) noexcept
     {
-        constexpr float kPi = 3.14159265358979323846f;
         const float invH = 1.0f / static_cast<float>(std::max(1, H));
 
         const double minSafePos = static_cast<double>(nRef - static_cast<int64_t>(latencySamples) + 4);
@@ -329,7 +439,7 @@ private:
         for (int64_t idx = idxStart; idx <= idxEnd; ++idx)
         {
             const double d = static_cast<double>(idx) - synthCenter;
-            const float w = 0.5f * (1.0f + std::cos(kPi * static_cast<float>(d) * invH));
+            const float w = hannWindow(static_cast<float>(d) * invH);
             if (w <= 0.0f)
                 continue;
 
@@ -362,6 +472,21 @@ private:
 
     double nextSynthTime = 0.0;
     double lastValidT0   = 218.1818;
+
+    // M1: cached Tout / alphaFmt (pure functions of the inputs below).
+    bool   toutCacheValid = false;
+    double cachedTout = 0.0;
+    double cachedAlphaFmt = 0.0;
+    float  cachedTargetVoiceMidi = 0.0f;
+    float  cachedCalibHz = 0.0f;
+    float  cachedFormantShiftSt = 0.0f;
+    bool   cachedPresvOn = false;
+    double cachedT0 = 0.0;
+
+    // L3: cached epoch step bounds (pure functions of T0).
+    double  cachedStepT0 = -1.0;
+    int64_t cachedStepLo = 0;
+    int64_t cachedStepHi = 0;
 };
 
 } // namespace sdtune
