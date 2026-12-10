@@ -509,15 +509,24 @@ void SDTuneAudioProcessorEditor::parameterChanged(const juce::String& parameterI
 
     if (!isApplyingPreset.load(std::memory_order_acquire) && parameterID != "calib")
     {
-        juce::MessageManager::callAsync([safeThis = juce::Component::SafePointer<SDTuneAudioProcessorEditor>(this)]
+        // L7: queue at most one preset-toggle reset; knob drags fire
+        // parameterChanged many times with the same effect.
+        if (!presetToggleAsyncPending.exchange(true, std::memory_order_acq_rel))
         {
-            if (safeThis != nullptr && safeThis->lastPresetIdx != -1)
+            juce::MessageManager::callAsync([safeThis = juce::Component::SafePointer<SDTuneAudioProcessorEditor>(this)]
             {
-                safeThis->lastPresetIdx = -1;
-                for (int k = 0; k < sdtune::kNumFactoryPresets; ++k)
-                    safeThis->presetButtons[static_cast<size_t>(k)].setToggleState(false, juce::dontSendNotification);
-            }
-        });
+                if (safeThis != nullptr)
+                {
+                    safeThis->presetToggleAsyncPending.store(false, std::memory_order_release);
+                    if (safeThis->lastPresetIdx != -1)
+                    {
+                        safeThis->lastPresetIdx = -1;
+                        for (int k = 0; k < sdtune::kNumFactoryPresets; ++k)
+                            safeThis->presetButtons[static_cast<size_t>(k)].setToggleState(false, juce::dontSendNotification);
+                    }
+                }
+            });
+        }
     }
 
     if (isSilentIdleAtomic.load(std::memory_order_acquire))
@@ -537,6 +546,44 @@ void SDTuneAudioProcessorEditor::parameterChanged(const juce::String& parameterI
             }
         });
     }
+}
+
+const juce::String& SDTuneAudioProcessorEditor::getDetectedPitchReadoutCached()
+{
+    const auto& pkt = lastTelePacket;
+    const bool showValue = (pkt.voiced != 0 && pkt.pitchInMidi > 0.0f);
+    const int nearest = showValue ? juce::roundToInt(pkt.pitchInMidi) : 0;
+    const int cents = showValue ? juce::roundToInt((pkt.pitchInMidi - static_cast<float>(nearest)) * 100.0f) : 0;
+
+    // The displayed text is a pure function of (voiced, nearest, cents).
+    if (static_cast<int>(pkt.voiced) != cachedDetectedVoiced
+        || nearest != cachedDetectedNote || cents != cachedDetectedCents)
+    {
+        cachedDetectedPitchStr = formatDetectedPitchReadout(pkt);
+        cachedDetectedVoiced = static_cast<int>(pkt.voiced);
+        cachedDetectedNote = nearest;
+        cachedDetectedCents = cents;
+    }
+    return cachedDetectedPitchStr;
+}
+
+const juce::String& SDTuneAudioProcessorEditor::getTargetNoteReadoutCached()
+{
+    const auto& pkt = lastTelePacket;
+    const bool showValue = (pkt.voiced != 0 && pkt.pitchTargetMidi > 0.0f);
+    const int targetNote = showValue ? juce::roundToInt(pkt.pitchTargetMidi) : 0;
+    const int calibInt = juce::roundToInt(lastCalibHz);
+
+    // The displayed text is a pure function of (voiced, targetNote, calibHz).
+    if (static_cast<int>(pkt.voiced) != cachedTargetVoiced
+        || targetNote != cachedTargetNote || calibInt != cachedTargetCalibHz)
+    {
+        cachedTargetNoteStr = formatTargetNoteReadout(pkt, lastCalibHz);
+        cachedTargetVoiced = static_cast<int>(pkt.voiced);
+        cachedTargetNote = targetNote;
+        cachedTargetCalibHz = calibInt;
+    }
+    return cachedTargetNoteStr;
 }
 
 void SDTuneAudioProcessorEditor::updateVisualStates()
@@ -778,22 +825,55 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
     }
 }
 
-void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
+void SDTuneAudioProcessorEditor::ensureSidebarStaticImage()
 {
-    const auto& pal    = lookAndFeel.getCurrentPalette();
     const float scaleX = static_cast<float>(getWidth()) / static_cast<float>(kBaseWidth);
-    const float scaleY = static_cast<float>(getHeight()) / static_cast<float>(kBaseHeight);
-    const float scale  = juce::jmin(scaleX, scaleY);
-
     const float sidebarW = static_cast<float>(kSidebarW) * scaleX;
-    const float headerH  = static_cast<float>(kHeaderH) * scaleY;
-    const float visH     = static_cast<float>(kVisH) * scaleY;
+    const float renderScale = juce::jlimit(1.0f, 4.0f,
+        juce::Component::getApproximateScaleFactorForComponent(this));
+    const int theme = (isDarkTheme ? 1 : 0) + (isCyanTheme ? 2 : 0);
 
-    // 1. Opaque main background
-    g.fillAll(pal.baseBg);
+    if (sidebarStaticImage.isValid()
+        && sidebarCacheW == getWidth() && sidebarCacheH == getHeight()
+        && std::abs(sidebarCacheRenderScale - renderScale) < 1e-6f
+        && sidebarCacheTheme == theme)
+    {
+        return;
+    }
 
-    // 2. Opaque left sidebar
-    const juce::Rectangle<float> sidebarRect(0.0f, 0.0f, sidebarW, static_cast<float>(getHeight()));
+    // The decor paths depend on the size; rebuild them first so the image
+    // always matches the current bounds.
+    rebuildSidebarDecorPath();
+
+    sidebarCacheW = getWidth();
+    sidebarCacheH = getHeight();
+    sidebarCacheRenderScale = renderScale;
+    sidebarCacheTheme = theme;
+
+    const float scaleY = static_cast<float>(getHeight()) / static_cast<float>(kBaseHeight);
+    rebuildSidebarStaticImage(sidebarW, scaleX, scaleY, renderScale);
+}
+
+void SDTuneAudioProcessorEditor::rebuildSidebarStaticImage(float sidebarW, float scaleX, float scaleY, float renderScale)
+{
+    const int imgW = juce::roundToInt(sidebarW * renderScale);
+    const int imgH = juce::roundToInt(static_cast<float>(getHeight()) * renderScale);
+    if (imgW < 8 || imgH < 8)
+    {
+        sidebarStaticImage = {};
+        return;
+    }
+
+    sidebarStaticImage = juce::Image(juce::Image::RGB, imgW, imgH, true);
+    juce::Graphics g(sidebarStaticImage);
+    g.addTransform(juce::AffineTransform::scale(renderScale, renderScale));
+
+    const auto& pal = lookAndFeel.getCurrentPalette();
+    const float scale = juce::jmin(scaleX, scaleY);
+    const float heightF = static_cast<float>(getHeight());
+
+    // Opaque left sidebar background
+    const juce::Rectangle<float> sidebarRect(0.0f, 0.0f, sidebarW, heightF);
     g.setColour(pal.sidebarBg);
     g.fillRect(sidebarRect);
 
@@ -826,9 +906,9 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
 
     // Crisp 2 px divider + dark outer seam
     g.setColour(pal.baseBg);
-    g.fillRect(sidebarW - 4.0f * scaleX, 0.0f, 2.0f, static_cast<float>(getHeight()));
+    g.fillRect(sidebarW - 4.0f * scaleX, 0.0f, 2.0f, heightF);
     g.setColour(pal.textMain);
-    g.fillRect(sidebarW - 1.5f, 0.0f, 1.5f, static_cast<float>(getHeight()));
+    g.fillRect(sidebarW - 1.5f, 0.0f, 1.5f, heightF);
 
     // Sidebar title & spec tag (fonts are base sizes; the LookAndFeel scales them)
     g.setColour(pal.textInverted);
@@ -851,24 +931,53 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
                                           juce::roundToInt(sidebarW - 30.0f * scaleX), juce::roundToInt(14.0f * scaleY)),
                      juce::Justification::centredLeft, 1, 0.88f);
 
-    // Sidebar Monitors: DETECTED PITCH & TARGET NOTE
+    // Sidebar Monitors labels (values are drawn per repaint in paint())
     g.setColour(pal.textInverted);
     g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
     g.drawText("DETECTED PITCH", juce::Rectangle<float>(11.0f * scaleX, 82.0f * scaleY, sidebarW - 22.0f * scaleX, 13.0f * scaleY),
                juce::Justification::centredLeft, false);
+    g.drawText("TARGET NOTE", juce::Rectangle<float>(11.0f * scaleX, 130.0f * scaleY, sidebarW - 22.0f * scaleX, 13.0f * scaleY),
+               juce::Justification::centredLeft, false);
 
+    // Sidebar Micro-tag for PDC fixed latency (moved below the CALIB control)
+    g.setColour(pal.textInverted);
+    g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
+    g.drawFittedText("16.0 ms PDC // ZERO-ALLOC",
+                     juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(242.0f * scaleY),
+                                          juce::roundToInt(sidebarW - 22.0f * scaleX), juce::roundToInt(12.0f * scaleY)),
+                     juce::Justification::centredLeft, 1, 0.88f);
+}
+
+void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
+{
+    const auto& pal    = lookAndFeel.getCurrentPalette();
+    const float scaleX = static_cast<float>(getWidth()) / static_cast<float>(kBaseWidth);
+    const float scaleY = static_cast<float>(getHeight()) / static_cast<float>(kBaseHeight);
+
+    const float sidebarW = static_cast<float>(kSidebarW) * scaleX;
+    const float headerH  = static_cast<float>(kHeaderH) * scaleY;
+    const float visH     = static_cast<float>(kVisH) * scaleY;
+
+    // 1. Opaque main background
+    g.fillAll(pal.baseBg);
+
+    // 2. Opaque left sidebar. Static decor, titles and labels come from the
+    // cached image (L5); only the pitch readouts and the status badge are
+    // drawn per repaint.
+    ensureSidebarStaticImage();
+    if (sidebarStaticImage.isValid())
+        g.drawImage(sidebarStaticImage, juce::Rectangle<float>(0.0f, 0.0f, sidebarW, static_cast<float>(getHeight())));
+
+    // Sidebar Monitors: DETECTED PITCH & TARGET NOTE (dynamic values, L6)
+    g.setColour(pal.textInverted);
     g.setFont(lookAndFeel.getHeavyFontOptions(20.0f));
-    g.drawFittedText(formatDetectedPitchReadout(lastTelePacket),
+    g.drawFittedText(getDetectedPitchReadoutCached(),
                      juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(96.0f * scaleY),
                                           juce::roundToInt(sidebarW - 22.0f * scaleX), juce::roundToInt(26.0f * scaleY)),
                      juce::Justification::centredLeft, 1, 0.88f);
 
-    g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
-    g.drawText("TARGET NOTE", juce::Rectangle<float>(11.0f * scaleX, 130.0f * scaleY, sidebarW - 22.0f * scaleX, 13.0f * scaleY),
-               juce::Justification::centredLeft, false);
-
     g.setFont(lookAndFeel.getHeavyFontOptions(20.0f));
-    g.drawFittedText(formatTargetNoteReadout(lastTelePacket, lastCalibHz),
+    g.drawFittedText(getTargetNoteReadoutCached(),
                      juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(144.0f * scaleY),
                                           juce::roundToInt(sidebarW - 22.0f * scaleX), juce::roundToInt(26.0f * scaleY)),
                      juce::Justification::centredLeft, 1, 0.88f);
@@ -900,14 +1009,6 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
     }
     g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
     g.drawFittedText(badgeText, badgeRect.reduced(5.0f * scaleX, 0.0f).toNearestInt(), juce::Justification::centred, 1, 0.88f);
-
-    // Sidebar Micro-tag for PDC fixed latency (moved below the CALIB control)
-    g.setColour(pal.textInverted);
-    g.setFont(lookAndFeel.getNumericFontOptions(11.5f));
-    g.drawFittedText("16.0 ms PDC // ZERO-ALLOC",
-                     juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(242.0f * scaleY),
-                                          juce::roundToInt(sidebarW - 22.0f * scaleX), juce::roundToInt(12.0f * scaleY)),
-                     juce::Justification::centredLeft, 1, 0.88f);
 
     // 3. Inline header bar (26 px): title, scale-name readout, range switch, presets
     const auto header = getHeaderLayout();
