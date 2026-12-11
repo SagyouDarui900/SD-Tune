@@ -18,6 +18,7 @@ struct ColorPalette
     juce::Colour textInverted;
     juce::Colour headerBandBg;
     juce::Colour borderLine;
+    juce::Colour textDisabled;
 };
 
 // Fixed Light / Orange palette (same as SD-EQ v1.1.3). No theme switching.
@@ -29,8 +30,211 @@ inline const ColorPalette kFixedPalette = {
     juce::Colour(0xFF3B2E25), // textMain
     juce::Colour(0xFFFFFFFF), // textInverted
     juce::Colour(0xFF3B2E25), // headerBandBg
-    juce::Colour(0xFFD6D6D6)  // borderLine
+    juce::Colour(0xFFD6D6D6), // borderLine
+    juce::Colour(0xFF7A6A5E)  // textDisabled
 };
+
+// ---------------------------------------------------------------------------
+// SD-Series decoration helpers (dense honeycomb rosette, multi-parallel
+// 45-degree circuit frames, corner gussets, stepped fade vias).
+//
+// Drawing rules shared by all five plug-ins:
+//  - Uniform scale sc = min(scaleX, scaleY) for decor geometry and stroke
+//    widths, so 45-degree angles and hexagon proportions never distort.
+//  - Parallel-trace corner offsets use tan(22.5 deg) = sqrt(2) - 1, keeping
+//    the perpendicular line spacing exact through horizontal / 45-degree /
+//    vertical segments (no 0.5 * off approximation).
+//  - Horizontal / vertical line centres are pixel-snapped (odd widths to
+//    pixel centres, even widths to pixel boundaries) and stroke widths are
+//    quantized to 1.0 / 1.5 / 2.0 px to avoid uneven anti-aliasing.
+//  - Continuous polylines are built as one juce::Path (startNewSubPath /
+//    lineTo) and stroked with PathStrokeType(w, mitered, butt).
+// ---------------------------------------------------------------------------
+namespace decor
+{
+
+constexpr float kTan22_5 = 0.41421356f; // sqrt(2) - 1
+
+// Pixel snap for 1.0 px lines (centre on a pixel centre).
+inline float snapOdd(float v) noexcept { return std::round(v) + 0.5f; }
+
+// Pixel snap for 2.0 px lines (centre on a pixel boundary).
+inline float snapEven(float v) noexcept { return std::round(v); }
+
+// Flat-top regular hexagon (vertex at angle 0, then every 60 degrees),
+// appended to path as a closed sub-path.
+inline void addHexagon(juce::Path& path, float cx, float cy, float radius)
+{
+    constexpr float kDeg60 = 1.0471975511965977f;
+    for (int i = 0; i < 6; ++i)
+    {
+        const float angle = static_cast<float>(i) * kDeg60;
+        const float px = cx + radius * std::cos(angle);
+        const float py = cy + radius * std::sin(angle);
+        if (i == 0)
+            path.startNewSubPath(px, py);
+        else
+            path.lineTo(px, py);
+    }
+    path.closeSubPath();
+}
+
+// Centre-to-centre distance of adjacent cells in a dense honeycomb rosette:
+// two flat-top hexagons of circumradius R separated by a gap-wide groove.
+inline float hexCellDistance(float radius, float gap) noexcept
+{
+    return std::sqrt(3.0f) * radius + gap;
+}
+
+// Centre of cell (col, row) of a dense rosette whose (0, 0) cell centre is
+// origin. Columns run diagonally: each next column is shifted by
+// (+0.8660254 d, +0.5 d); rows inside a column are spaced by d vertically.
+// Every cell is adjacent to its vertical and diagonal neighbours with the
+// same gap-wide groove.
+inline juce::Point<float> hexCellCenter(juce::Point<float> origin, int col, int row,
+                                        float radius, float gap) noexcept
+{
+    const float d = hexCellDistance(radius, gap);
+    return { origin.x + static_cast<float>(col) * 0.8660254f * d,
+             origin.y + (static_cast<float>(row) + 0.5f * static_cast<float>(col)) * d };
+}
+
+// Appends one rosette cell to the fill path for its style and to the matching
+// outline path. Style 0 = dark fill (headerBandBg) with a light outline,
+// style 1 = light fill (textInverted) with a dark outline,
+// style 2 = sub fill (subDecor) with a light outline. Any of the paths may
+// be nullptr to skip that part.
+inline void addRosetteCell(juce::Path* darkFill, juce::Path* lightFill, juce::Path* subFill,
+                           juce::Path* darkOutline, juce::Path* lightOutline,
+                           juce::Point<float> centre, float radius, int style)
+{
+    if (style == 0)
+    {
+        if (darkFill != nullptr)     addHexagon(*darkFill, centre.x, centre.y, radius);
+        if (lightOutline != nullptr) addHexagon(*lightOutline, centre.x, centre.y, radius);
+    }
+    else if (style == 1)
+    {
+        if (lightFill != nullptr)   addHexagon(*lightFill, centre.x, centre.y, radius);
+        if (darkOutline != nullptr) addHexagon(*darkOutline, centre.x, centre.y, radius);
+    }
+    else
+    {
+        if (subFill != nullptr)      addHexagon(*subFill, centre.x, centre.y, radius);
+        if (lightOutline != nullptr) addHexagon(*lightOutline, centre.x, centre.y, radius);
+    }
+}
+
+// Chamfered rectangle outline (top-right corner cut at 45 degrees) appended
+// as a closed sub-path. Used for the outer line of a parallel circuit frame.
+inline void addChamferedRectOutline(juce::Path& path, float x, float y, float w, float h, float chamfer)
+{
+    path.startNewSubPath(x, y);
+    path.lineTo(x + w - chamfer, y);
+    path.lineTo(x + w, y + chamfer);
+    path.lineTo(x + w, y + h);
+    path.lineTo(x, y + h);
+    path.closeSubPath();
+}
+
+// Inner line of a chamfered-rectangle parallel frame, offset inward by off
+// (perpendicular distance). The chamfer shrinks by off * (1 - tan(22.5 deg))
+// so the 45-degree segment keeps the exact same spacing as the straight
+// segments.
+inline void addChamferedRectInnerOutline(juce::Path& path, float x, float y, float w, float h,
+                                         float chamfer, float off)
+{
+    const float innerChamfer = chamfer - off * (1.0f - kTan22_5);
+    addChamferedRectOutline(path, x + off, y + off, w - 2.0f * off, h - 2.0f * off,
+                            std::max(0.0f, innerChamfer));
+}
+
+// Corner gusset: right triangle with a 45-degree hypotenuse, appended as a
+// closed sub-path. (x, y) is the right-angle corner; sx / sy give the leg
+// directions (+1 / -1); leg is the leg length. When innerLeg > 0 a second,
+// similar triangle offset by (leg - innerLeg) along both legs is appended
+// (double gusset frame).
+inline void addCornerGusset(juce::Path& path, float x, float y, float sx, float sy,
+                            float leg, float innerLeg = 0.0f)
+{
+    path.startNewSubPath(x, y);
+    path.lineTo(x + sx * leg, y);
+    path.lineTo(x, y + sy * leg);
+    path.closeSubPath();
+
+    if (innerLeg > 0.0f && innerLeg < leg)
+    {
+        const float inset = leg - innerLeg;
+        path.startNewSubPath(x + sx * inset, y + sy * inset);
+        path.lineTo(x + sx * leg, y + sy * inset);
+        path.lineTo(x + sx * inset, y + sy * leg);
+        path.closeSubPath();
+    }
+}
+
+// Stepped fade via array: 4 ring vias in a vertical column, outer diameter
+// 6.5 px, stroke 1.5 px, centre spacing 10 or 11 px (all times sc), alpha
+// stepping 1.00 / 0.72 / 0.45 / 0.22 from the top. topCentre is the centre
+// of the top via. Drawn directly (alpha differs per via, so no shared path).
+inline void drawFadeViaArray(juce::Graphics& g, juce::Point<float> topCentre,
+                             float spacing, juce::Colour colour, float sc)
+{
+    static constexpr float kAlphas[4] = { 1.00f, 0.72f, 0.45f, 0.22f };
+    const float r = 3.25f * sc;
+    for (int i = 0; i < 4; ++i)
+    {
+        const float cy = topCentre.y + static_cast<float>(i) * spacing * sc;
+        g.setColour(colour.withAlpha(kAlphas[i]));
+        g.drawEllipse(topCentre.x - r, cy - r, r * 2.0f, r * 2.0f, 1.5f * sc);
+    }
+}
+
+// Offset copy of a polyline (points in order), shifted by dist along the
+// left-hand normal of travel direction. Miter joins keep the perpendicular
+// spacing exact through 45-degree bends (the miter factor is 1/cos(half
+// bend angle), which is where tan(22.5 deg) enters for a 45-degree bend).
+// Used to build the second line of a double parallel trace.
+inline void addOffsetPolyline(juce::Path& path, const juce::Point<float>* points,
+                              int numPoints, float dist)
+{
+    if (numPoints < 2)
+        return;
+
+    auto normalOf = [](juce::Point<float> a, juce::Point<float> b) {
+        const auto d = b - a;
+        const float len = std::max(1.0e-6f, d.getDistanceFromOrigin());
+        return juce::Point<float>(-d.y / len, d.x / len); // left-hand normal
+    };
+
+    for (int i = 0; i < numPoints; ++i)
+    {
+        juce::Point<float> offset;
+        if (i == 0)
+        {
+            offset = normalOf(points[0], points[1]) * dist;
+        }
+        else if (i == numPoints - 1)
+        {
+            offset = normalOf(points[numPoints - 2], points[numPoints - 1]) * dist;
+        }
+        else
+        {
+            const auto n1 = normalOf(points[i - 1], points[i]);
+            const auto n2 = normalOf(points[i], points[i + 1]);
+            const auto miter = n1 + n2;
+            const float denom = std::max(0.2f, miter.x * n1.x + miter.y * n1.y);
+            offset = miter * (dist / denom);
+        }
+
+        const auto p = points[i] + offset;
+        if (i == 0)
+            path.startNewSubPath(p);
+        else
+            path.lineTo(p);
+    }
+}
+
+} // namespace decor
 
 /**
  * SD-Series Y2K / BMS BGA-inspired opaque high-contrast vector LookAndFeel:
@@ -221,8 +425,14 @@ public:
     {
         const auto& p = getCurrentPalette();
         const auto bounds = button.getLocalBounds().toFloat().reduced(0.8f);
-        const float corner = bounds.getHeight() * 0.5f; // piano / sidebar variants (existing)
-        const float rad = std::min(5.0f, bounds.getHeight() * 0.45f); // standard buttons
+        const float w = bounds.getWidth();
+        const float h = bounds.getHeight();
+        // Corner radius cap: tall narrow buttons (piano black keys) must not
+        // collapse into ellipses, so the radius is limited by width as well
+        // as height. The sidebar pill keeps its half-height radius, capped
+        // by a quarter of the width.
+        const float corner = std::min(h * 0.5f, w * 0.25f); // sidebar variant
+        const float rad = juce::jmin(5.0f * uiScale, w * 0.25f, h * 0.45f);
         const bool isOn = button.getToggleState();
         const bool onSidebar   = static_cast<bool>(button.getProperties().getWithDefault("onSidebar", false));
         const bool isBlackKey  = static_cast<bool>(button.getProperties().getWithDefault("pianoBlackKey", false));
@@ -266,16 +476,16 @@ public:
                 // the black-key OFF fill
                 g.setColour(shouldDrawButtonAsDown ? p.headerBandBg
                                                    : p.mainAccent.darker(0.35f));
-                g.fillRoundedRectangle(bounds, corner);
+                g.fillRoundedRectangle(bounds, rad);
                 g.setColour(p.mainAccent);
-                g.drawRoundedRectangle(bounds, corner, 1.5f);
+                g.drawRoundedRectangle(bounds, rad, 1.5f);
             }
             else
             {
                 g.setColour(shouldDrawButtonAsHighlighted ? p.headerBandBg : p.textMain);
-                g.fillRoundedRectangle(bounds, corner);
+                g.fillRoundedRectangle(bounds, rad);
                 g.setColour(p.borderLine);
-                g.drawRoundedRectangle(bounds, corner, 1.4f);
+                g.drawRoundedRectangle(bounds, rad, 1.4f);
             }
             return;
         }
@@ -306,28 +516,31 @@ public:
         if (onSidebar)
             g.setColour(isOn ? p.sidebarBg : p.textInverted);
         else if (isDimmed)
-            g.setColour(isOn ? p.textMain : p.borderLine);
+            g.setColour(isOn ? p.textMain : p.textDisabled);
         else if (isBlackKey)
             g.setColour(p.textInverted);
         else if (!button.isEnabled())
-            g.setColour(p.borderLine);
+            g.setColour(p.textDisabled);
         else
             g.setColour(isOn ? p.textInverted : p.textMain);
 
-        const float fs = std::max(10.0f, static_cast<float>(button.getHeight()) * 0.58f);
+        // Font size cap: tall buttons (piano black keys) must not grow the
+        // text until it ellipsizes.
+        const float fs = juce::jlimit(10.0f, 14.0f * uiScale,
+                                      static_cast<float>(button.getHeight()) * 0.52f);
         g.setFont(monoFont(fs));
-        g.drawFittedText(button.getButtonText(), button.getLocalBounds().reduced(2, 0), juce::Justification::centred, 1, 0.88f);
+        g.drawFittedText(button.getButtonText(), button.getLocalBounds().reduced(2, 0), juce::Justification::centred, 1, 0.65f);
     }
 
     void drawComboBox(juce::Graphics& g, int w, int h, bool, int, int, int, int, juce::ComboBox&) override
     {
         const auto& p = getCurrentPalette();
         auto bounds = juce::Rectangle<float>(0.8f, 0.8f, static_cast<float>(w) - 1.6f, static_cast<float>(h) - 1.6f);
-        const float rad = static_cast<float>(h) * 0.28f;
+        const float rad = std::min(5.0f * uiScale, static_cast<float>(h) * 0.28f);
         g.setColour(p.baseBg);
         g.fillRoundedRectangle(bounds, rad);
         g.setColour(p.textMain);
-        g.drawRoundedRectangle(bounds, rad, static_cast<float>(h) * 0.08f);
+        g.drawRoundedRectangle(bounds, rad, 1.4f * uiScale);
 
         juce::Path arrow;
         const float ax = static_cast<float>(w) - static_cast<float>(h) * 0.625f;

@@ -233,9 +233,16 @@ public:
     }
 
     // Zone D corner chamfers, cached on resize (see paint step 3b).
+    // Each scope corner gets a double 45-degree line: main 2.0 px chamfer
+    // (leg 14 px, inset 2 px) and an auxiliary 1.0 px chamfer offset 3.5 px
+    // inward. The inner leg shrinks by off * (1 - tan(22.5 deg)) so the
+    // perpendicular spacing stays exact. Right corners sit on the scope /
+    // detune divider (not the outer frame) so they never cross the DETUNE
+    // badge.
     void rebuildCornerDecor()
     {
         cornerStrokePath.clear();
+        cornerInnerStrokePath.clear();
         cornerViaPath.clear();
 
         const float w = static_cast<float>(getWidth());
@@ -244,30 +251,36 @@ public:
             return;
 
         const float s = uiScale();
-        const float m = 2.0f * s;    // inset from the outer frame
-        const float leg = 10.0f * s; // chamfer leg (8-12 px)
-        const float viaR = 1.5f * s; // 3.0 px dia via, centred on the chamfer
+        const float m = 2.0f * s;     // inset from the outer frame
+        const float leg = 14.0f * s;  // main chamfer leg
+        const float off = 3.5f * s;   // parallel spacing
+        const float innerM = m + off;
+        const float innerLeg = leg - off * (1.0f - decor::kTan22_5);
+        const float viaR = 1.5f * s;  // 3.0 px dia via, centred on the main chamfer
+        const float rightX = w - 56.0f * s; // scope / detune divider
 
-        // Top-left
-        cornerStrokePath.startNewSubPath(m, m + leg);
-        cornerStrokePath.lineTo(m + leg, m);
-        cornerViaPath.addEllipse(m + leg * 0.5f - viaR, m + leg * 0.5f - viaR,
-                                 viaR * 2.0f, viaR * 2.0f);
-        // Top-right
-        cornerStrokePath.startNewSubPath(w - m - leg, m);
-        cornerStrokePath.lineTo(w - m, m + leg);
-        cornerViaPath.addEllipse(w - m - leg * 0.5f - viaR, m + leg * 0.5f - viaR,
-                                 viaR * 2.0f, viaR * 2.0f);
-        // Bottom-left
-        cornerStrokePath.startNewSubPath(m, h - m - leg);
-        cornerStrokePath.lineTo(m + leg, h - m);
-        cornerViaPath.addEllipse(m + leg * 0.5f - viaR, h - m - leg * 0.5f - viaR,
-                                 viaR * 2.0f, viaR * 2.0f);
-        // Bottom-right
-        cornerStrokePath.startNewSubPath(w - m - leg, h - m);
-        cornerStrokePath.lineTo(w - m, h - m - leg);
-        cornerViaPath.addEllipse(w - m - leg * 0.5f - viaR, h - m - leg * 0.5f - viaR,
-                                 viaR * 2.0f, viaR * 2.0f);
+        auto addCorner = [this, viaR](float cornerX, float cornerY, float sx, float sy,
+                                      float inset, float chamferLeg, juce::Path& path) {
+            path.startNewSubPath(cornerX + sx * inset, cornerY + sy * (inset + chamferLeg));
+            path.lineTo(cornerX + sx * (inset + chamferLeg), cornerY + sy * inset);
+            juce::ignoreUnused(viaR);
+        };
+
+        // Top-left / top-right / bottom-left / bottom-right (main + inner)
+        addCorner(0.0f, 0.0f, 1.0f, 1.0f, m, leg, cornerStrokePath);
+        addCorner(rightX, 0.0f, -1.0f, 1.0f, m, leg, cornerStrokePath);
+        addCorner(0.0f, h, 1.0f, -1.0f, m, leg, cornerStrokePath);
+        addCorner(rightX, h, -1.0f, -1.0f, m, leg, cornerStrokePath);
+        addCorner(0.0f, 0.0f, 1.0f, 1.0f, innerM, innerLeg, cornerInnerStrokePath);
+        addCorner(rightX, 0.0f, -1.0f, 1.0f, innerM, innerLeg, cornerInnerStrokePath);
+        addCorner(0.0f, h, 1.0f, -1.0f, innerM, innerLeg, cornerInnerStrokePath);
+        addCorner(rightX, h, -1.0f, -1.0f, innerM, innerLeg, cornerInnerStrokePath);
+
+        const float mid = m + leg * 0.5f;
+        cornerViaPath.addEllipse(mid - viaR, mid - viaR, viaR * 2.0f, viaR * 2.0f);
+        cornerViaPath.addEllipse(rightX - mid - viaR, mid - viaR, viaR * 2.0f, viaR * 2.0f);
+        cornerViaPath.addEllipse(mid - viaR, h - mid - viaR, viaR * 2.0f, viaR * 2.0f);
+        cornerViaPath.addEllipse(rightX - mid - viaR, h - mid - viaR, viaR * 2.0f, viaR * 2.0f);
     }
 
     void paint(juce::Graphics& g) override
@@ -284,7 +297,7 @@ public:
 
         const float s = uiScale();
         const float pianoW  = 52.0f * s;
-        const float detuneW = 48.0f * s;
+        const float detuneW = 56.0f * s;
         const float scopeW  = std::max(40.0f, bounds.getWidth() - pianoW - detuneW);
         const float scopeX  = pianoW;
         const float detuneX = bounds.getWidth() - detuneW;
@@ -316,15 +329,20 @@ public:
         g.setColour(pal.textMain);
         g.fillRect(detuneX - 0.75f, 0.0f, 1.5f, heightF);
 
-        // 3b. Zone D corner decor: 45-degree chamfer lines (8-12 px) + a
-        // 3.0 px via at each inner corner of the outer frame, cached in
-        // resized(). Drawn after the static background but before the
-        // C-note labels, trajectories and detune readout, so the decor never
-        // covers waveform or numeric content.
+        // 3b. Zone D corner decor: double 45-degree chamfer lines (main
+        // 2.0 px + inner 1.0 px) + a 3.0 px via at each scope corner,
+        // cached in resized(). Drawn after the static background but before
+        // the C-note labels, trajectories and detune readout, so the decor
+        // never covers waveform or numeric content.
         if (cornerStrokePath.isEmpty())
             rebuildCornerDecor();
         g.setColour(pal.borderLine);
-        g.strokePath(cornerStrokePath, juce::PathStrokeType(juce::jmax(1.0f, 1.0f * s)));
+        g.strokePath(cornerInnerStrokePath,
+                     juce::PathStrokeType(1.0f * s, juce::PathStrokeType::mitered,
+                                          juce::PathStrokeType::butt));
+        g.strokePath(cornerStrokePath,
+                     juce::PathStrokeType(2.0f * s, juce::PathStrokeType::mitered,
+                                          juce::PathStrokeType::butt));
         g.setColour(pal.mainAccent);
         g.fillPath(cornerViaPath);
 
@@ -435,7 +453,7 @@ private:
     {
         const float s = uiScale();
         const float pianoW = 52.0f * s;
-        const float detuneW = 48.0f * s;
+        const float detuneW = 56.0f * s;
         const float scopeW = std::max(40.0f, static_cast<float>(getWidth()) - pianoW - detuneW);
         const float badgeW = 72.0f * s;
         const float badgeH = 16.0f * s;
@@ -450,7 +468,7 @@ private:
         juce::Rectangle<float> readoutRect;
     };
 
-    // Detune column geometry in detune-local coordinates (detune width 48 px base).
+    // Detune column geometry in detune-local coordinates (detune width 56 px base).
     DetuneGeometry getDetuneGeometry(float detuneW, float heightF, float s) const noexcept
     {
         DetuneGeometry geo;
@@ -459,7 +477,7 @@ private:
         geo.meterBox = juce::Rectangle<float>(0.0f, 26.0f * s, detuneW,
                                               heightF - 26.0f * s - readoutH - bottomPad);
         geo.barW = 14.0f * s;
-        geo.barX = 24.0f * s; // 4 px gap between the side labels (right edge 20*s) and the bar
+        geo.barX = 32.0f * s; // 4 px gap between the side labels (right edge 28*s) and the bar
         geo.centerY = geo.meterBox.getCentreY();
         geo.halfBarH = geo.meterBox.getHeight() * 0.5f;
         geo.readoutRect = juce::Rectangle<float>(0.0f, heightF - readoutH - bottomPad,
@@ -472,14 +490,15 @@ private:
         return a.baseBg == b.baseBg && a.sidebarBg == b.sidebarBg
             && a.mainAccent == b.mainAccent && a.subDecor == b.subDecor
             && a.textMain == b.textMain && a.textInverted == b.textInverted
-            && a.headerBandBg == b.headerBandBg && a.borderLine == b.borderLine;
+            && a.headerBandBg == b.headerBandBg && a.borderLine == b.borderLine
+            && a.textDisabled == b.textDisabled;
     }
 
     void ensureBackgroundCache()
     {
         const float s = uiScale();
         const float pianoW  = 52.0f * s;
-        const float detuneW = 48.0f * s;
+        const float detuneW = 56.0f * s;
         const float scopeW  = std::max(40.0f, static_cast<float>(getWidth()) - pianoW - detuneW);
         const int heightI   = getHeight();
         const int tileW     = juce::roundToInt(pianoW + scopeW);
@@ -649,14 +668,15 @@ private:
             const float heightF = static_cast<float>(heightI);
             g.fillAll(pal.baseBg);
 
-            // Header pill "DETUNE" (44.1 px at 11.5 px SemiBold, fits the 48 px
-            // meter column without widening it)
+            // Header pill "DETUNE" across the 56 px meter column. The font
+            // scales with ps (UI scale x render scale) like the geometry,
+            // so the text fits at every editor size.
             const float badgeH = 16.0f * ps;
             const auto badgeRect = juce::Rectangle<float>(0.0f, 0.0f, pDetuneW, badgeH);
             g.setColour(pal.headerBandBg);
             g.fillRoundedRectangle(badgeRect, badgeH * 0.5f);
             g.setColour(pal.textInverted);
-            g.setFont(lookAndFeel.monoFont(11.5f * rs));
+            g.setFont(lookAndFeel.monoFont(11.5f * ps));
             g.drawFittedText("DETUNE", badgeRect.toNearestInt(), juce::Justification::centred, 1, 0.88f);
 
             const auto geo = getDetuneGeometry(pDetuneW, heightF, ps);
@@ -668,10 +688,10 @@ private:
             g.drawRect(geo.barX, geo.meterBox.getY(), geo.barW, geo.meterBox.getHeight(), 1.0f * rs);
 
             // Side scale labels (+50 / 0 / -50). The labels end 4 px left of
-            // the bar (label width 20 px, bar starts at 24 px).
+            // the bar (label width 28 px, bar starts at 32 px).
             g.setColour(pal.textMain);
-            g.setFont(lookAndFeel.monoFont(11.5f * rs));
-            const float labelW = 20.0f * ps;
+            g.setFont(lookAndFeel.monoFont(11.5f * ps));
+            const float labelW = 28.0f * ps;
             g.drawText("+50", juce::Rectangle<float>(0.0f, geo.meterBox.getY() - 3.0f * ps,
                                                      labelW, 10.0f * ps),
                        juce::Justification::centredRight, false);
@@ -754,7 +774,7 @@ private:
 
     void paintDetuneDynamic(juce::Graphics& g, float detuneX, const ColorPalette& pal, float s)
     {
-        const float detuneW = 48.0f * s;
+        const float detuneW = 56.0f * s;
         const float heightF = static_cast<float>(getHeight());
         const auto geo = getDetuneGeometry(detuneW, heightF, s);
 
@@ -842,8 +862,10 @@ private:
     juce::Path targetPath;
     juce::Path correctedPath;
 
-    // Zone D corner decor cache (rebuilt in resized())
+    // Zone D corner decor cache (rebuilt in resized()): main 2.0 px
+    // chamfers, inner 1.0 px chamfers, and the corner vias
     juce::Path cornerStrokePath;
+    juce::Path cornerInnerStrokePath;
     juce::Path cornerViaPath;
 };
 

@@ -325,11 +325,24 @@ private:
     juce::TextButton t2PresvButton { "PRESV" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> t2PresvAttachment;
 
-    // Cached Y2K honeycomb & 45-degree geometric vector decor paths
-    juce::Path sidebarDecorStrokePath;
-    juce::Path sidebarDecorFillPath;
-    juce::Path sidebarDecorSubFillPath;
-    juce::Path sidebarDecorSubStrokePath;
+    // Cached Y2K honeycomb rosette & 45-degree circuit decor paths, split by
+    // fill colour and stroke width (rebuilt in resized(), drawn into the
+    // cached sidebar image). Main frame lines are 2.0 px, auxiliary parallel
+    // lines 1.0 px, rosette cell outlines 1.5 px (all times the UI scale).
+    juce::Path sidebarDecorDarkFillPath;    // headerBandBg rosette cells
+    juce::Path sidebarDecorLightFillPath;   // textInverted rosette cells + vias
+    juce::Path sidebarDecorSubFillPath;     // subDecor fills
+    juce::Path sidebarDecorWhite2Path;      // textInverted stroke, 2.0 px (main frames)
+    juce::Path sidebarDecorWhite1Path;      // textInverted stroke, 1.0 px (aux parallels, gussets)
+    juce::Path sidebarDecorSub1Path;        // subDecor stroke, 1.0 px (aux parallels)
+    juce::Path sidebarDecorDark15Path;      // headerBandBg stroke, 1.5 px (light cell outlines)
+    juce::Path sidebarDecorWhite15Path;     // textInverted stroke, 1.5 px (dark cell outlines)
+
+    // Stepped fade via array anchors (top via centre, logical sidebar
+    // coordinates), set in rebuildSidebarDecorPath() and drawn with
+    // per-via alpha into the cached sidebar image.
+    juce::Point<float> sidebarFadeViaTopA {};
+    juce::Point<float> sidebarFadeViaTopB {};
 
     // Cached Zone C deck bus-line decor (rebuilt in resized(), drawn in paint())
     juce::Path deckBusStrokePath;

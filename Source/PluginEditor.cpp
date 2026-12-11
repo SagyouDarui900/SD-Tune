@@ -18,22 +18,6 @@ constexpr int kBottomMargin = 14;
 constexpr int kColW1        = 208;
 constexpr int kColW234      = 192;
 
-void addHexagonToPath(juce::Path& path, float cx, float cy, float radius)
-{
-    constexpr float kDeg60 = 1.0471975511965977f;
-    for (int i = 0; i < 6; ++i)
-    {
-        const float angle = static_cast<float>(i) * kDeg60;
-        const float px = cx + radius * std::cos(angle);
-        const float py = cy + radius * std::sin(angle);
-        if (i == 0)
-            path.startNewSubPath(px, py);
-        else
-            path.lineTo(px, py);
-    }
-    path.closeSubPath();
-}
-
 // Chamfered rectangle: top-right corner cut at 45 degrees (Y2K header shape,
 // same as SD-EQ drawChamferedRect).
 void drawChamferedRect(juce::Graphics& g, float x, float y, float w, float h, float ch)
@@ -207,6 +191,7 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
     auto fmtDb = [](double v)
     {
         if (v <= -59.9) return juce::String("MUTE");
+        if (std::abs(v) < 0.05) v = 0.0; // suppress "-0.0 dB"
         return juce::String(v, 1) + " dB";
     };
     auto parseDb = [](const juce::String& text) -> double
@@ -221,6 +206,7 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
     };
     auto fmtShift = [](double v)
     {
+        if (std::abs(v) < 0.05) v = 0.0; // suppress "-0.0 st"
         return (v > 0.05 ? "+" : "") + juce::String(v, 1) + " st";
     };
     auto fmtFine = [](double v)
@@ -236,7 +222,11 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
     setupKnob(bypLevelKnob,  "byp_level",  "BYP LVL", false, fmtDb, parseDb);
     setupKnob(bypPanKnob,    "byp_pan",    "BYP PAN", true,  fmtPan, parsePan);
     setupKnob(masterVolKnob, "master_vol", "MASTER",  true,
-              [](double v) { return (v > 0.05 ? "+" : "") + juce::String(v, 1) + " dB"; }, parseStandardUnitValue);
+              [](double v)
+              {
+                  if (std::abs(v) < 0.05) v = 0.0; // suppress "-0.0 dB"
+                  return (v > 0.05 ? "+" : "") + juce::String(v, 1) + " dB";
+              }, parseStandardUnitValue);
 
     // Column 3: TONE 1 (MAIN)
     setupKnob(t1LevelKnob, "t1_level", "LEVEL", false, fmtDb, parseDb);
@@ -350,7 +340,8 @@ SDTuneAudioProcessorEditor::HeaderLayout SDTuneAudioProcessorEditor::getHeaderLa
 
     HeaderLayout layout;
     int x = sidebarW + juce::roundToInt(8.0f * scaleX);
-    layout.titleRect = { x, 0, juce::roundToInt(84.0f * scaleX), headerH };
+    // PITCH SCOPE capsule badge (100 px: badge fill + fitted display text)
+    layout.titleRect = { x, 0, juce::roundToInt(100.0f * scaleX), headerH };
     x = layout.titleRect.getRight() + juce::roundToInt(4.0f * scaleX);
     // Scale-name readout: 104 px (measured: the longest preset-only name,
     // "MAJOR PENTATONIC", needs 100.3 px at 12 px Medium squeezed to 0.88)
@@ -643,8 +634,8 @@ void SDTuneAudioProcessorEditor::updateVisualStates()
     auto setBypassState = [&pal](LabeledKnob& k, bool bypassed)
     {
         k.slider.getProperties().set("moduleBypassed", bypassed);
-        k.label.setColour(juce::Label::textColourId, bypassed ? pal.borderLine : pal.textMain);
-        k.slider.setColour(juce::Slider::textBoxTextColourId, bypassed ? pal.borderLine : pal.textMain);
+        k.label.setColour(juce::Label::textColourId, bypassed ? pal.textDisabled : pal.textMain);
+        k.slider.setColour(juce::Slider::textBoxTextColourId, bypassed ? pal.textDisabled : pal.textMain);
         k.slider.repaint();
     };
 
@@ -682,7 +673,10 @@ void SDTuneAudioProcessorEditor::applyFixedPalette()
                      &t2LevelKnob, &t2PanKnob, &t2TransKnob, &t2FineKnob, &t2ShiftKnob })
     {
         k->slider.setColour(juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
-        k->slider.setColour(juce::Slider::textBoxBackgroundColourId, pal.sidebarBg);
+        // Knob value boxes match the other four plug-ins: baseBg fill,
+        // textMain text (textDisabled while the module is bypassed, set in
+        // updateVisualStates()).
+        k->slider.setColour(juce::Slider::textBoxBackgroundColourId, pal.baseBg);
         k->slider.setColour(juce::Slider::textBoxHighlightColourId, pal.subDecor.withAlpha(0.45f));
         k->slider.setColour(juce::Slider::textBoxTextColourId, pal.textMain);
     }
@@ -772,7 +766,8 @@ void SDTuneAudioProcessorEditor::rebuildDeckDecorPath()
     const float bandBottom = visH + static_cast<float>(kBandH) * scaleY;
     // Zone C: horizontal bus line just below the column header bands
     // (ctrlY + 4), above the knob labels (which start at ctrlY + 7).
-    const float busY = bandBottom + 4.0f * scaleY;
+    // Pixel-snapped to a pixel centre for its 1.0 px stroke.
+    const float busY = sdtune::decor::snapOdd(bandBottom + 4.0f * scaleY);
 
     const float colXf[4] = {
         sidebarW,
@@ -795,7 +790,7 @@ void SDTuneAudioProcessorEditor::rebuildDeckDecorPath()
     {
         // Short vertical stub from the header-band bottom edge to the bus,
         // with a via at each column centre on the bus line.
-        const float cx = colXf[i] + colWf[i] * 0.5f;
+        const float cx = sdtune::decor::snapOdd(colXf[i] + colWf[i] * 0.5f);
         deckBusStrokePath.startNewSubPath(cx, bandBottom);
         deckBusStrokePath.lineTo(cx, busY);
         deckBusViaPath.addEllipse(cx - viaR, busY - viaR, viaR * 2.0f, viaR * 2.0f);
@@ -813,115 +808,215 @@ void SDTuneAudioProcessorEditor::rebuildDeckDecorPath()
 
 void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
 {
-    sidebarDecorStrokePath.clear();
-    sidebarDecorFillPath.clear();
+    sidebarDecorDarkFillPath.clear();
+    sidebarDecorLightFillPath.clear();
     sidebarDecorSubFillPath.clear();
-    sidebarDecorSubStrokePath.clear();
+    sidebarDecorWhite2Path.clear();
+    sidebarDecorWhite1Path.clear();
+    sidebarDecorSub1Path.clear();
+    sidebarDecorDark15Path.clear();
+    sidebarDecorWhite15Path.clear();
 
+    // Uniform scale for all decor geometry and stroke widths (the window
+    // aspect is fixed, so scaleX == scaleY in practice, but decor must not
+    // depend on that). Coordinates below are base-size (960x600) values
+    // multiplied by sc; right-anchored elements hang from sbW.
     const float scaleX = static_cast<float>(getWidth()) / static_cast<float>(kBaseWidth);
     const float scaleY = static_cast<float>(getHeight()) / static_cast<float>(kBaseHeight);
-    const float scale  = juce::jmin(scaleX, scaleY);
-    const float sbW    = static_cast<float>(getWidth()) * (static_cast<float>(kSidebarW)
-                                                            / static_cast<float>(kBaseWidth));
+    const float sc = juce::jmin(scaleX, scaleY);
+    const float sbW = static_cast<float>(kSidebarW) * scaleX;
 
-    // Zone A (sidebar top-right, x = sbW-44..sbW-8, y = 6..125): keep the
-    // existing upper-right hexagon + 45-degree bent framing lines. The title
-    // text ("SD-Tune", x = 11..~102) and subtitle end well left of the hexagon
-    // (centre x = sbW-14, r = 12 -> x = 138..162) and the top line sits at
-    // y = 6, above the title rect (y = 10..37), so nothing overlaps.
+    namespace decor = sdtune::decor;
+
+    auto addVia = [](juce::Path& path, float cx, float cy, float r) {
+        path.addEllipse(cx - r, cy - r, r * 2.0f, r * 2.0f);
+    };
+
+    // Zone A (sidebar top-right): dense hexagon cell inside a double
+    // parallel 45-degree frame with a corner gusset in the chamfer pocket.
+    // The title text ("SD-Tune", x = 11..~102) ends well left of the cell
+    // (centre x = sbW-22, R = 10 -> x = 132..152 at base size) and the top
+    // frame line sits at y = 6, above the title rect (y = 10..37).
     {
-        const float rTop = 12.0f * scale;
-        const float cx1 = sbW - 14.0f * scaleX;
-        const float cy1 = 20.0f * scaleY;
-        addHexagonToPath(sidebarDecorSubFillPath, cx1, cy1, rTop * 0.72f);
-        addHexagonToPath(sidebarDecorStrokePath, cx1, cy1, rTop);
+        const float cx = sbW - 22.0f * sc;
+        const float cy = 24.0f * sc;
+        const float rTop = 10.0f * sc;
+        decor::addRosetteCell(&sidebarDecorDarkFillPath, nullptr, nullptr,
+                              nullptr, &sidebarDecorWhite15Path,
+                              { cx, cy }, rTop, 0);
+        decor::addHexagon(sidebarDecorSubFillPath, cx, cy, rTop * 0.58f);
 
-        for (int k = 0; k < 2; ++k)
-        {
-            const float off = static_cast<float>(k) * 3.8f * scale;
-            sidebarDecorStrokePath.startNewSubPath(cx1 - 30.0f * scaleX, 6.0f * scaleY + off);
-            sidebarDecorStrokePath.lineTo(sbW - 22.0f * scaleX - off, 6.0f * scaleY + off);
-            sidebarDecorStrokePath.lineTo(sbW - 8.0f * scaleX - off, 19.0f * scaleY + off * 1.4f);
-            sidebarDecorStrokePath.lineTo(sbW - 8.0f * scaleX - off, 118.0f * scaleY);
-        }
+        // Main frame line (2.0 px, pixel-snapped) + auxiliary parallel line
+        // (1.0 px, subDecor) offset 3.5 px inward. The offset polyline keeps
+        // the perpendicular spacing exact through the 45-degree bend.
+        const float frameTopY = decor::snapEven(6.0f * sc);
+        const float frameRightX = decor::snapEven(sbW - 6.0f * sc);
+        const juce::Point<float> framePts[4] = {
+            { 100.0f * sc, frameTopY },
+            { sbW - 20.0f * sc, frameTopY },
+            { frameRightX, 20.0f * sc },
+            { frameRightX, 118.0f * sc }
+        };
+        sidebarDecorWhite2Path.startNewSubPath(framePts[0]);
+        for (int i = 1; i < 4; ++i)
+            sidebarDecorWhite2Path.lineTo(framePts[i]);
+        decor::addOffsetPolyline(sidebarDecorSub1Path, framePts, 4, -3.5f * sc);
+
+        // Double gusset in the chamfer pocket (right-angle corner at the
+        // frame's top-right, legs 9 / 6 px).
+        decor::addCornerGusset(sidebarDecorWhite1Path, frameRightX, frameTopY,
+                               -1.0f, 1.0f, 9.0f * sc, 6.0f * sc);
+        addVia(sidebarDecorLightFillPath, frameRightX, 118.0f * sc, 2.2f * sc);
     }
 
-    // Zone B (sidebar lower part, y = 220..height-16): Y-trace, staircase
-    // trace and a regular 6-hexagon honeycomb. All of it sits below the PDC
-    // micro-tag (y = 242..254); the old random 10-hexagon cluster, the
-    // y = 310 / 420 bent lines and the 4 vertical dots are removed.
-    // Decor colours here are subDecor / textInverted only.
+    // Zone B (sidebar lower part, below the PDC spec tag band at
+    // y = 240..256): double-line Y-trace with a split gusset, double
+    // staircase trace, framed 6-cell honeycomb rosette with fade vias, and
+    // parallel bus traces filling the lower sidebar. Nothing here overlaps
+    // the title, monitors, CALIB control or the PDC tag.
     {
-        // Y-trace: one trunk splits at 45 degrees into two parallel wires
-        // (Tone 1 / Tone 2). Vias (3.0 px dia) at the split and at both
-        // branch ends.
-        const float cx = sbW * 0.5f;
-        const float yTop = 266.0f * scaleY;
-        const float ySplit = 284.0f * scaleY;
-        const float yEnd = 302.0f * scaleY;
-        const float branchDx = 18.0f * scaleX;
-        const float stubLen = 10.0f * scaleY;
-        sidebarDecorStrokePath.startNewSubPath(cx, yTop);
-        sidebarDecorStrokePath.lineTo(cx, ySplit);
-        sidebarDecorStrokePath.startNewSubPath(cx, ySplit);
-        sidebarDecorStrokePath.lineTo(cx - branchDx, yEnd);
-        sidebarDecorStrokePath.startNewSubPath(cx, ySplit);
-        sidebarDecorStrokePath.lineTo(cx + branchDx, yEnd);
-        sidebarDecorStrokePath.startNewSubPath(cx - branchDx, yEnd);
-        sidebarDecorStrokePath.lineTo(cx - branchDx, yEnd + stubLen);
-        sidebarDecorStrokePath.startNewSubPath(cx + branchDx, yEnd);
-        sidebarDecorStrokePath.lineTo(cx + branchDx, yEnd + stubLen);
-        const float viaR = 1.5f * scale;
-        sidebarDecorFillPath.addEllipse(cx - viaR, ySplit - viaR, viaR * 2.0f, viaR * 2.0f);
-        sidebarDecorFillPath.addEllipse(cx - branchDx - viaR, yEnd - viaR, viaR * 2.0f, viaR * 2.0f);
-        sidebarDecorFillPath.addEllipse(cx + branchDx - viaR, yEnd - viaR, viaR * 2.0f, viaR * 2.0f);
-
-        // Staircase trace: horizontal/vertical steps, small via (3.0 px dia)
-        // at every corner. Base y = 330..372.
-        const float stY0 = 330.0f * scaleY;
-        const float stDy = 14.0f * scaleY;
-        const float stX[5] = { 8.0f * scaleX, 44.0f * scaleX, 84.0f * scaleX,
-                               124.0f * scaleX, 156.0f * scaleX };
-        sidebarDecorStrokePath.startNewSubPath(stX[0], stY0);
-        sidebarDecorStrokePath.lineTo(stX[1], stY0);
-        sidebarDecorStrokePath.lineTo(stX[1], stY0 + stDy);
-        sidebarDecorStrokePath.lineTo(stX[2], stY0 + stDy);
-        sidebarDecorStrokePath.lineTo(stX[2], stY0 + 2.0f * stDy);
-        sidebarDecorStrokePath.lineTo(stX[3], stY0 + 2.0f * stDy);
-        sidebarDecorStrokePath.lineTo(stX[3], stY0 + 3.0f * stDy);
-        sidebarDecorStrokePath.lineTo(stX[4], stY0 + 3.0f * stDy);
-        const float stCorners[6][2] = {
-            { stX[1], stY0 }, { stX[1], stY0 + stDy },
-            { stX[2], stY0 + stDy }, { stX[2], stY0 + 2.0f * stDy },
-            { stX[3], stY0 + 2.0f * stDy }, { stX[3], stY0 + 3.0f * stDy }
+        // Y-trace: one trunk splits at 45 degrees into two parallel buses
+        // (Tone 1 / Tone 2). Each run is a double line: main 2.0 px white
+        // on the outside, auxiliary 1.0 px subDecor 3.5 px inside it. The
+        // trunk centreline x = 66 puts the main line on x = 64 (pixel
+        // boundary, snapped for its 2.0 px width) and the auxiliary on
+        // x = 67.5 (pixel centre, snapped for its 1.0 px width).
+        const float cx = 66.0f * sc;
+        const juce::Point<float> trunkPts[2] = { { cx, 264.0f * sc }, { cx, 282.0f * sc } };
+        const juce::Point<float> branchLPts[3] = {
+            { cx, 282.0f * sc }, { 48.0f * sc, 300.0f * sc }, { 48.0f * sc, 312.0f * sc }
         };
-        for (const auto& c : stCorners)
-            sidebarDecorFillPath.addEllipse(c[0] - viaR, c[1] - viaR, viaR * 2.0f, viaR * 2.0f);
-
-        // Regular honeycomb: 6 hexagons, r = 9.0 px, pointy-top
-        // (addHexagonToPath starts at angle 0), horizontal spacing sqrt(3)*r,
-        // vertical spacing 1.5*r, even rows shifted by half a step.
-        // 2 columns x 3 rows; the middle row (the centre 2) is filled with
-        // textInverted, the surrounding 4 are subDecor outlines.
-        // Base rows y = 400 / 413.5 / 427, x0 = 70.
-        const float hexR = 9.0f * scale;
-        const float hexDx = std::sqrt(3.0f) * hexR;
-        const float hexDy = 1.5f * hexR;
-        const float hexY0 = 400.0f * scaleY;
-        const float hexX0 = 70.0f * scaleX;
-        for (int row = 0; row < 3; ++row)
+        const juce::Point<float> branchRPts[3] = {
+            { cx, 282.0f * sc }, { 84.0f * sc, 300.0f * sc }, { 84.0f * sc, 312.0f * sc }
+        };
+        for (const auto* pts : { trunkPts, branchLPts, branchRPts })
         {
-            const float cy = hexY0 + static_cast<float>(row) * hexDy;
-            const float xOff = (row % 2 == 0) ? 0.0f : hexDx * 0.5f;
-            for (int col = 0; col < 2; ++col)
+            const int n = (pts == trunkPts) ? 2 : 3;
+            decor::addOffsetPolyline(sidebarDecorWhite2Path, pts, n, 2.0f * sc);
+            decor::addOffsetPolyline(sidebarDecorSub1Path, pts, n, -1.5f * sc);
+        }
+        addVia(sidebarDecorLightFillPath, cx, 282.0f * sc, 2.2f * sc);
+        addVia(sidebarDecorLightFillPath, 48.0f * sc, 300.0f * sc, 2.2f * sc);
+        addVia(sidebarDecorLightFillPath, 84.0f * sc, 300.0f * sc, 2.2f * sc);
+        addVia(sidebarDecorSubFillPath, 48.0f * sc, 312.0f * sc, 1.8f * sc);
+        addVia(sidebarDecorSubFillPath, 84.0f * sc, 312.0f * sc, 1.8f * sc);
+
+        // Triangular gusset in the V pocket below the split point (double
+        // triangle, 1.0 px white).
+        sidebarDecorWhite1Path.startNewSubPath(cx, 287.0f * sc);
+        sidebarDecorWhite1Path.lineTo(59.0f * sc, 295.0f * sc);
+        sidebarDecorWhite1Path.lineTo(73.0f * sc, 295.0f * sc);
+        sidebarDecorWhite1Path.closeSubPath();
+        sidebarDecorWhite1Path.startNewSubPath(cx, 289.5f * sc);
+        sidebarDecorWhite1Path.lineTo(62.0f * sc, 294.0f * sc);
+        sidebarDecorWhite1Path.lineTo(70.0f * sc, 294.0f * sc);
+        sidebarDecorWhite1Path.closeSubPath();
+
+        // Short parallel traces flanking the Y at trunk height, with end
+        // vias (main 2.0 px snapped to a pixel boundary, aux 1.0 px 3.5 px
+        // below it on a pixel centre).
+        const float flankY = decor::snapEven(272.0f * sc);
+        const float flankSegs[2][2] = { { 12.0f, 38.0f }, { 94.0f, 140.0f } };
+        for (const auto& seg : flankSegs)
+        {
+            sidebarDecorWhite2Path.startNewSubPath(seg[0] * sc, flankY);
+            sidebarDecorWhite2Path.lineTo(seg[1] * sc, flankY);
+            sidebarDecorSub1Path.startNewSubPath(seg[0] * sc, flankY + 3.5f * sc);
+            sidebarDecorSub1Path.lineTo(seg[1] * sc, flankY + 3.5f * sc);
+            addVia(sidebarDecorLightFillPath, seg[1] * sc, flankY, 2.2f * sc);
+        }
+
+        // Staircase trace (pitch quantization motif): main 1.0 px white line
+        // with pixel-snapped horizontal / vertical runs, auxiliary 1.0 px
+        // subDecor line offset 3.5 px, small via at every corner.
+        const float stX[5] = { 12.0f, 44.0f, 84.0f, 124.0f, 152.0f };
+        const float stY0 = 330.0f;
+        const float stDy = 14.0f;
+        const float stairRaw[8][2] = {
+            { stX[0], stY0 },             { stX[1], stY0 },
+            { stX[1], stY0 + stDy },      { stX[2], stY0 + stDy },
+            { stX[2], stY0 + 2.0f * stDy }, { stX[3], stY0 + 2.0f * stDy },
+            { stX[3], stY0 + 3.0f * stDy }, { stX[4], stY0 + 3.0f * stDy }
+        };
+        juce::Point<float> stairPts[8];
+        for (int i = 0; i < 8; ++i)
+            stairPts[i] = { decor::snapOdd(stairRaw[i][0] * sc),
+                            decor::snapOdd(stairRaw[i][1] * sc) };
+        sidebarDecorWhite1Path.startNewSubPath(stairPts[0]);
+        for (int i = 1; i < 8; ++i)
+            sidebarDecorWhite1Path.lineTo(stairPts[i]);
+        decor::addOffsetPolyline(sidebarDecorSub1Path, stairPts, 8, -3.5f * sc);
+        for (int i = 1; i < 7; ++i)
+            addVia(sidebarDecorLightFillPath, stairPts[i].x, stairPts[i].y, 1.8f * sc);
+
+        // Framed dense honeycomb rosette: 6 cells, uniform R = 11 px,
+        // gap = 2.2 px, 2 columns x 3 rows on the exact hex lattice. The
+        // centre 2 cells are headerBandBg fill, the surrounding 4 are
+        // textInverted fill with a dark outline. The rosette is enclosed
+        // by a double parallel chamfered frame (main 2.0 px white, aux
+        // 1.0 px subDecor 3.5 px inside, chamfer corrected with
+        // tan(22.5 deg)) with gussets at the top-left (outside) and
+        // bottom-right (inside) corners and a fade via column inside the
+        // right side of the frame.
+        const float frameX = decor::snapEven(28.0f * sc);
+        const float frameY = decor::snapEven(388.0f * sc);
+        const float frameW = 84.0f * sc;
+        const float frameH = 92.0f * sc;
+        const float frameChamfer = 14.0f * sc;
+        decor::addChamferedRectOutline(sidebarDecorWhite2Path, frameX, frameY,
+                                       frameW, frameH, frameChamfer);
+        decor::addChamferedRectInnerOutline(sidebarDecorSub1Path, frameX, frameY,
+                                            frameW, frameH, frameChamfer, 3.5f * sc);
+        decor::addCornerGusset(sidebarDecorWhite1Path, frameX, frameY,
+                               -1.0f, -1.0f, 12.0f * sc, 8.0f * sc);
+        decor::addCornerGusset(sidebarDecorWhite1Path,
+                               frameX + frameW - 3.5f * sc, frameY + frameH - 3.5f * sc,
+                               -1.0f, -1.0f, 10.0f * sc, 6.5f * sc);
+
+        const float hexR = 11.0f * sc;
+        const float hexGap = 2.2f * sc;
+        const juce::Point<float> hexOrigin { 56.0f * sc, 408.0f * sc };
+        for (int col = 0; col < 2; ++col)
+        {
+            for (int row = 0; row < 3; ++row)
             {
-                const float hcx = hexX0 + xOff + static_cast<float>(col) * hexDx;
-                if (row == 1)
-                    addHexagonToPath(sidebarDecorFillPath, hcx, cy, hexR * 0.82f);
-                else
-                    addHexagonToPath(sidebarDecorSubStrokePath, hcx, cy, hexR);
+                const auto centre = decor::hexCellCenter(hexOrigin, col, row, hexR, hexGap);
+                const int style = (row == 1) ? 0 : 1; // centre 2 cells dark
+                decor::addRosetteCell(&sidebarDecorDarkFillPath, &sidebarDecorLightFillPath,
+                                      nullptr, &sidebarDecorDark15Path,
+                                      &sidebarDecorWhite15Path, centre, hexR, style);
             }
         }
+        sidebarFadeViaTopA = { 98.0f * sc, 410.0f * sc };
+
+        // Parallel bus traces below the frame: two 45-degree jog runs
+        // (main 2.0 px white snapped to pixel boundaries, aux 1.0 px
+        // subDecor offset 3.5 px) with end vias, a bottom-left corner
+        // gusset and a fade via column at the lower right.
+        const juce::Point<float> bus1Pts[4] = {
+            { 12.0f * sc, decor::snapEven(500.0f * sc) },
+            { 110.0f * sc, decor::snapEven(500.0f * sc) },
+            { 124.0f * sc, decor::snapEven(514.0f * sc) },
+            { 152.0f * sc, decor::snapEven(514.0f * sc) }
+        };
+        const juce::Point<float> bus2Pts[4] = {
+            { 12.0f * sc, decor::snapEven(550.0f * sc) },
+            { 40.0f * sc, decor::snapEven(550.0f * sc) },
+            { 54.0f * sc, decor::snapEven(536.0f * sc) },
+            { 152.0f * sc, decor::snapEven(536.0f * sc) }
+        };
+        for (const auto* pts : { bus1Pts, bus2Pts })
+        {
+            sidebarDecorWhite2Path.startNewSubPath(pts[0]);
+            for (int i = 1; i < 4; ++i)
+                sidebarDecorWhite2Path.lineTo(pts[i]);
+            decor::addOffsetPolyline(sidebarDecorSub1Path, pts, 4, -3.5f * sc);
+            addVia(sidebarDecorLightFillPath, pts[3].x, pts[3].y, 2.2f * sc);
+            addVia(sidebarDecorSubFillPath, pts[0].x, pts[0].y, 1.8f * sc);
+        }
+        decor::addCornerGusset(sidebarDecorWhite1Path, 10.0f * sc, 590.0f * sc,
+                               1.0f, -1.0f, 14.0f * sc, 9.0f * sc);
+        sidebarFadeViaTopB = { sbW - 18.0f * sc, 552.0f * sc };
     }
 }
 
@@ -974,21 +1069,42 @@ void SDTuneAudioProcessorEditor::rebuildSidebarStaticImage(float sidebarW, float
     g.setColour(pal.sidebarBg);
     g.fillRect(sidebarRect);
 
-    // Vector honeycomb & 45-degree lines inside sidebar
+    // Dense honeycomb rosette & multi-parallel 45-degree circuit decor
+    // inside the sidebar. Stroke widths are quantized (main frame 2.0 px,
+    // auxiliary parallels 1.0 px, rosette outlines 1.5 px, all times the
+    // uniform scale) and stroked mitered / butt so 45-degree corners stay
+    // sharp. Decor is drawn right after the background fill, before any
+    // text, so it never covers labels.
     {
         juce::Graphics::ScopedSaveState state(g);
         g.reduceClipRegion(sidebarRect.toNearestInt());
 
+        const auto stroke = [&g](const juce::Path& path, float width) {
+            g.strokePath(path, juce::PathStrokeType(width, juce::PathStrokeType::mitered,
+                                                    juce::PathStrokeType::butt));
+        };
+
         g.setColour(pal.subDecor);
         g.fillPath(sidebarDecorSubFillPath);
-
+        g.setColour(pal.headerBandBg);
+        g.fillPath(sidebarDecorDarkFillPath);
         g.setColour(pal.textInverted);
-        g.fillPath(sidebarDecorFillPath);
-        g.strokePath(sidebarDecorStrokePath, juce::PathStrokeType(juce::jmax(1.1f, 1.3f * scale)));
+        g.fillPath(sidebarDecorLightFillPath);
 
-        // Honeycomb outlines in subDecor (Zone B)
         g.setColour(pal.subDecor);
-        g.strokePath(sidebarDecorSubStrokePath, juce::PathStrokeType(juce::jmax(1.1f, 1.3f * scale)));
+        stroke(sidebarDecorSub1Path, 1.0f * scale);
+        g.setColour(pal.textInverted);
+        stroke(sidebarDecorWhite1Path, 1.0f * scale);
+        g.setColour(pal.headerBandBg);
+        stroke(sidebarDecorDark15Path, 1.5f * scale);
+        g.setColour(pal.textInverted);
+        stroke(sidebarDecorWhite15Path, 1.5f * scale);
+        stroke(sidebarDecorWhite2Path, 2.0f * scale);
+
+        // Stepped fade via arrays (inside the rosette frame and at the
+        // lower right of the sidebar)
+        sdtune::decor::drawFadeViaArray(g, sidebarFadeViaTopA, 11.0f, pal.textInverted, scale);
+        sdtune::decor::drawFadeViaArray(g, sidebarFadeViaTopB, 11.0f, pal.textInverted, scale);
     }
 
     // Sidebar boundary (SD-EQ): textMain 2 px line + mainAccent via at each end
@@ -1028,12 +1144,15 @@ void SDTuneAudioProcessorEditor::rebuildSidebarStaticImage(float sidebarW, float
     g.drawText("TARGET NOTE", juce::Rectangle<float>(11.0f * scaleX, 130.0f * scaleY, sidebarW - 22.0f * scaleX, 13.0f * scaleY),
                juce::Justification::centredLeft, false);
 
-    // Sidebar Micro-tag for PDC fixed latency (moved below the CALIB control)
+    // Sidebar Micro-tag for PDC fixed latency (below the CALIB control),
+    // on a headerBandBg spec-tag band like the "YIN + PSOLA" tag above
+    g.setColour(pal.headerBandBg);
+    g.fillRect(11.0f * scaleX, 240.0f * scaleY, sidebarW - 24.0f * scaleX, 16.0f * scaleY);
     g.setColour(pal.textInverted);
     g.setFont(lookAndFeel.monoFont(10.5f));
     g.drawFittedText("16.0 ms PDC // ZERO-ALLOC",
-                     juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(242.0f * scaleY),
-                                          juce::roundToInt(sidebarW - 22.0f * scaleX), juce::roundToInt(12.0f * scaleY)),
+                     juce::Rectangle<int>(juce::roundToInt(14.0f * scaleX), juce::roundToInt(240.0f * scaleY),
+                                          juce::roundToInt(sidebarW - 30.0f * scaleX), juce::roundToInt(16.0f * scaleY)),
                      juce::Justification::centredLeft, 1, 0.88f);
 }
 
@@ -1104,8 +1223,19 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
     g.setColour(pal.textMain);
     g.fillRect(sidebarW, headerH - 1.5f, static_cast<float>(getWidth()) - sidebarW, 1.5f);
 
-    g.setFont(lookAndFeel.displayFont(12.5f));
-    g.drawText("PITCH SCOPE", header.titleRect.toFloat(), juce::Justification::centredLeft, false);
+    // PITCH SCOPE capsule badge (same shape as the other plug-ins' upper
+    // visualizer headings: headerBandBg fill + textInverted text)
+    {
+        const auto scopeBadgeRect = header.titleRect.toFloat()
+                                   .withHeight(18.0f * scaleY)
+                                   .withCentre(header.titleRect.toFloat().getCentre());
+        g.setColour(pal.headerBandBg);
+        g.fillRoundedRectangle(scopeBadgeRect, scopeBadgeRect.getHeight() * 0.5f);
+        g.setColour(pal.textInverted);
+        g.setFont(lookAndFeel.displayFont(11.5f));
+        g.drawFittedText("PITCH SCOPE", scopeBadgeRect.reduced(4.0f * scaleX, 0.0f).toNearestInt(),
+                         juce::Justification::centred, 1, 0.65f);
+    }
 
     // Header readout shows the current scale name (the detected pitch is
     // already shown large in the sidebar). Long names fall back to the preset
@@ -1157,12 +1287,13 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
                                                      bandY,
                                                      colWf[i] - 8.0f * scaleX,
                                                      bandH);
-        const bool dimHeader = (i == 2 && lastT1Muted) || (i == 3 && lastT2Muted);
-        g.setColour(dimHeader ? pal.borderLine : pal.headerBandBg);
+        // Header bands stay headerBandBg even while the module is muted
+        // (TONE 1 / TONE 2), so the section titles keep their contrast.
+        g.setColour(pal.headerBandBg);
         drawChamferedRect(g, bandRect.getX(), bandRect.getY(),
                           bandRect.getWidth(), bandRect.getHeight(), 6.0f * scale);
 
-        g.setColour(dimHeader ? pal.textMain : pal.textInverted);
+        g.setColour(pal.textInverted);
         g.setFont(lookAndFeel.displayFont(12.5f));
         g.drawFittedText(colTitles[i], bandRect.reduced(5.0f * scaleX, 0.0f).toNearestInt(),
                          juce::Justification::centredLeft, 1, 0.88f);
@@ -1174,7 +1305,9 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
     if (deckBusStrokePath.isEmpty())
         rebuildDeckDecorPath();
     g.setColour(pal.borderLine);
-    g.strokePath(deckBusStrokePath, juce::PathStrokeType(1.0f * scale));
+    g.strokePath(deckBusStrokePath, juce::PathStrokeType(1.0f * scale,
+                                                         juce::PathStrokeType::mitered,
+                                                         juce::PathStrokeType::butt));
     g.setColour(pal.mainAccent);
     g.fillPath(deckBusViaPath);
 }
