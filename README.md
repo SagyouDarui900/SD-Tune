@@ -118,8 +118,8 @@
 
 ```powershell
 # 1. サブモジュール（JUCE）を含めてクローン
-git clone --recurse-submodules https://github.com/SagyouDarui900/SD_tune.git
-cd SD_tune
+git clone --recurse-submodules https://github.com/SagyouDarui900/SD-tune.git
+cd SD-tune
 
 # 2. CMake 構成
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
@@ -150,7 +150,7 @@ GitHub Actions は `main` への push と pull request でビルドとテスト�
 ## ディレクトリ構成
 
 ```text
-SD_tune/
+SD-tune/
 ├── CMakeLists.txt
 ├── LICENSE
 ├── Resources/

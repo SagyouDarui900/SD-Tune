@@ -118,8 +118,8 @@ Requirements: Windows 10 / 11 (x64), CMake 3.22 or later, Visual Studio 2022 (De
 
 ```powershell
 # 1. Clone with the JUCE submodule
-git clone --recurse-submodules https://github.com/SagyouDarui900/SD_tune.git
-cd SD_tune
+git clone --recurse-submodules https://github.com/SagyouDarui900/SD-tune.git
+cd SD-tune
 
 # 2. Configure CMake
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
@@ -150,7 +150,7 @@ GitHub Actions runs the build and tests on pushes and pull requests to `main`. A
 ## Directory Structure
 
 ```text
-SD_tune/
+SD-tune/
 ├── CMakeLists.txt
 ├── LICENSE
 ├── Resources/
