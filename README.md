@@ -7,7 +7,7 @@
 - **フォーマット**: VST3 (64-bit)
 - **対応 OS**: Windows 10 / Windows 11 (x64)
 - **フレームワーク**: JUCE 8 (C++20)
-- **バージョン**: 1.0.5
+- **バージョン**: 1.0.6
 - **ライセンス**: MIT License（本体ソースコード）
 
 ## 主な機能
@@ -108,7 +108,7 @@
 
 #### インストーラー版（推奨）
 
-1. GitHub の Releases ページから `SD-Tune-v1.0.5-win64-setup.exe` をダウンロードして実行します。
+1. GitHub の Releases ページから `SD-Tune-v1.0.6-win64-setup.exe` をダウンロードして実行します。
 2. インストーラーが `SD-Tune.vst3` を次のディレクトリに配置します。
    ```text
    C:\Program Files\Common Files\VST3\SD-Audio\SD-Tune.vst3
@@ -118,7 +118,7 @@
 
 #### ZIP 版（手動配置）
 
-1. GitHub の Releases ページから `SD-Tune-v1.0.5-win64-vst3.zip` をダウンロードします。
+1. GitHub の Releases ページから `SD-Tune-v1.0.6-win64-vst3.zip` をダウンロードします。
 2. zip を展開し、`SD-Tune.vst3` フォルダを次のディレクトリに配置します。
    ```text
    C:\Program Files\Common Files\VST3\SD-Tune.vst3
