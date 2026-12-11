@@ -65,7 +65,39 @@ jobs:
           Get-Item $zip | Select-Object Name, Length
 
       # ------------------------------------------------------------------ #
-      # 7. Create the GitHub Release with the zip attached
+      # 7. Build the Windows installer (Inno Setup)
+      # ------------------------------------------------------------------ #
+      - name: Build Windows Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          $tag = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME -ne "main" -and $env:GITHUB_REF_NAME -ne "master" -and $env:GITHUB_REF_NAME -notmatch '/') {
+            $env:GITHUB_REF_NAME
+          } else {
+            "latest"
+          }
+          $ver = $tag -replace '^v', ''
+          if ($ver -eq "latest") { $ver = "0.0.0" }
+          $vst3Path = "build/SDTune_artefacts/Release/VST3/SD-Tune.vst3"
+          if (-not (Test-Path $vst3Path)) {
+            $vst3Path = (Get-ChildItem -Path "build" -Recurse -Directory -Filter "SD-Tune.vst3" | Select-Object -First 1).FullName
+          }
+          $vst3Path = (Resolve-Path $vst3Path).Path
+          $setupBase = "SD-Tune-${tag}-win64-setup"
+          & $iscc `
+            "/DMyAppVersion=$ver" `
+            "/DVst3SourceDir=$vst3Path" `
+            "/DOutputDirPath=$((Get-Location).Path)" `
+            "/DOutputFileBase=$setupBase" `
+            "installer/SD-Tune.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          echo "SETUP_NAME=${setupBase}.exe" >> $env:GITHUB_ENV
+
+      # ------------------------------------------------------------------ #
+      # 8. Create the GitHub Release with the zip and installer attached
       # ------------------------------------------------------------------ #
       - name: Create GitHub Release
         shell: pwsh
@@ -78,4 +110,4 @@ jobs:
           Windows 64-bit VST3. Unzip and copy SD-Tune.vst3 to your VST3 folder, then rescan in your DAW.
           "@
           $notes | Out-File -Encoding utf8 release-notes.md
-          gh release create "${{ github.ref_name }}" --title "SD-Tune ${{ github.ref_name }}" --notes-file release-notes.md "SD-Tune-${{ github.ref_name }}-win64-vst3.zip"
+          gh release create "${{ github.ref_name }}" --title "SD-Tune ${{ github.ref_name }}" --notes-file release-notes.md "SD-Tune-${{ github.ref_name }}-win64-vst3.zip" "SD-Tune-${{ github.ref_name }}-win64-setup.exe"

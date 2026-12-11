@@ -106,11 +106,25 @@ All parameters support DAW automation and project save.
 
 ### Installation
 
-1. Download `SD-Tune-v1.0.5-win64-vst3.zip` from the Releases page and place the `SD-Tune.vst3` folder in the following directory.
+#### Installer (recommended)
+
+1. Download `SD-Tune-v1.0.5-win64-setup.exe` from the Releases page on GitHub and run it.
+2. The installer places `SD-Tune.vst3` in the following directory.
+   ```text
+   C:\Program Files\Common Files\VST3\SD-Audio\SD-Tune.vst3
+   ```
+   If Windows SmartScreen shows a warning, select "More info" and then "Run anyway".
+3. Start the DAW and rescan VST3 plugins.
+
+#### ZIP (manual placement)
+
+1. Download `SD-Tune-v1.0.5-win64-vst3.zip` from the Releases page on GitHub.
+2. Extract the zip and place the `SD-Tune.vst3` folder in the following directory.
    ```text
    C:\Program Files\Common Files\VST3\SD-Tune.vst3
    ```
-2. Start the DAW and rescan VST3 plugins.
+   Placing it in the `SD-Audio` subfolder (`C:\Program Files\Common Files\VST3\SD-Audio\SD-Tune.vst3`) is also acceptable.
+3. Start the DAW and rescan VST3 plugins.
 
 ### Build steps (Windows x64)
 
@@ -178,6 +192,8 @@ SD-tune/
 │   └── workflows/
 │       ├── ci.yml
 │       └── release.yml
+├── installer/
+│   └── SD-Tune.iss          # Windows installer (Inno Setup)
 └── JUCE/                    # git submodule (JUCE 8)
 ```
 

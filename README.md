@@ -106,11 +106,25 @@
 
 ### インストール
 
-1. リリースページから `SD-Tune-v1.0.5-win64-vst3.zip` をダウンロードし、`SD-Tune.vst3` フォルダを次のディレクトリに配置します。
+#### インストーラー版（推奨）
+
+1. GitHub の Releases ページから `SD-Tune-v1.0.5-win64-setup.exe` をダウンロードして実行します。
+2. インストーラーが `SD-Tune.vst3` を次のディレクトリに配置します。
+   ```text
+   C:\Program Files\Common Files\VST3\SD-Audio\SD-Tune.vst3
+   ```
+   Windows SmartScreen の警告が表示された場合は、「詳細情報」を選択してから「実行」を選択します。
+3. DAW を起動し、VST3 プラグインの再スキャンを実行します。
+
+#### ZIP 版（手動配置）
+
+1. GitHub の Releases ページから `SD-Tune-v1.0.5-win64-vst3.zip` をダウンロードします。
+2. zip を展開し、`SD-Tune.vst3` フォルダを次のディレクトリに配置します。
    ```text
    C:\Program Files\Common Files\VST3\SD-Tune.vst3
    ```
-2. DAW を起動し、VST3 プラグインの再スキャンを実行します。
+   `SD-Audio` サブフォルダ（`C:\Program Files\Common Files\VST3\SD-Audio\SD-Tune.vst3`）へ配置してもかまいません。
+3. DAW を起動し、VST3 プラグインの再スキャンを実行します。
 
 ### ビルド手順（Windows x64）
 
@@ -178,6 +192,8 @@ SD-tune/
 │   └── workflows/
 │       ├── ci.yml
 │       └── release.yml
+├── installer/
+│   └── SD-Tune.iss          # Windows インストーラー (Inno Setup)
 └── JUCE/                    # git サブモジュール (JUCE 8)
 ```
 
