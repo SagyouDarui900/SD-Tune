@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.6"
+  #define MyAppVersion "1.0.7"
 #endif
 #ifndef Vst3SourceDir
   #define Vst3SourceDir "..\build\SDTune_artefacts\Release\VST3\SD-Tune.vst3"
