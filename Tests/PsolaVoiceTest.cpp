@@ -1,5 +1,7 @@
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <vector>
 
@@ -161,6 +163,272 @@ void testNormalizedOlaFlatnessAndShifts()
     std::cout << "  [OK] Extreme +12 st formant @ 192 kHz: RMS=" << sExt.rmsDb << " dBFS, finite & stable\n";
 }
 
+// Reference implementation of the pre-change per-channel Catmull-Rom read.
+// The stereo path must reproduce these results bit for bit.
+float referenceReadCatmullRom(const std::vector<float>& ring, double pos)
+{
+    const double fl = std::floor(pos);
+    const int64_t idx0 = static_cast<int64_t>(fl);
+    const float t = static_cast<float>(pos - fl);
+
+    const float ym1 = ring[static_cast<size_t>((idx0 - 1) & sdtune::PitchDetector::kInputRingMask)];
+    const float y0  = ring[static_cast<size_t>((idx0)     & sdtune::PitchDetector::kInputRingMask)];
+    const float y1  = ring[static_cast<size_t>((idx0 + 1) & sdtune::PitchDetector::kInputRingMask)];
+    const float y2  = ring[static_cast<size_t>((idx0 + 2) & sdtune::PitchDetector::kInputRingMask)];
+
+    const float c0 = -0.5f * ym1 + 1.5f * y0 - 1.5f * y1 + 0.5f * y2;
+    const float c1 =         ym1 - 2.5f * y0 + 2.0f * y1 - 0.5f * y2;
+    const float c2 = -0.5f * ym1             + 0.5f * y1;
+    const float c3 =                      y0;
+
+    return ((c0 * t + c1) * t + c2) * t + c3;
+}
+
+uint32_t floatBits(float v)
+{
+    uint32_t b = 0;
+    std::memcpy(&b, &v, sizeof(b));
+    return b;
+}
+
+void testCatmullRomStereoBitIdentical()
+{
+    const int ringSize = sdtune::PitchDetector::kInputRingSize;
+    std::vector<float> ringL(static_cast<size_t>(ringSize), 0.0f);
+    std::vector<float> ringR(static_cast<size_t>(ringSize), 0.0f);
+
+    // Deterministic pseudo-random contents (distinct per channel), with
+    // extreme magnitudes sprinkled in.
+    uint32_t state = 0x12345678u;
+    auto nextRand = [&state]()
+    {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<float>(static_cast<int32_t>(state >> 8) % 2000001 - 1000000) * 1.0e-6f;
+    };
+    for (int i = 0; i < ringSize; ++i)
+    {
+        ringL[static_cast<size_t>(i)] = nextRand() * 2.0f;
+        ringR[static_cast<size_t>(i)] = nextRand() * 2.0f;
+    }
+    ringL[0] = 100.0f;   ringR[0] = -100.0f;
+    ringL[1] = 1.0e-30f; ringR[1] = -1.0e-30f;
+    ringL[static_cast<size_t>(ringSize - 1)] = 0.5f;
+    ringR[static_cast<size_t>(ringSize - 1)] = -0.25f;
+
+    auto checkPos = [&](double pos)
+    {
+        float sL = 0.0f, sR = 0.0f;
+        sdtune::PsolaVoice::readCatmullRomStereoForTest(ringL, ringR, pos, sL, sR);
+        CHECK(floatBits(sL) == floatBits(referenceReadCatmullRom(ringL, pos)));
+        CHECK(floatBits(sR) == floatBits(referenceReadCatmullRom(ringR, pos)));
+        CHECK(floatBits(sL) == floatBits(sdtune::PsolaVoice::readCatmullRomForTest(ringL, pos)));
+        CHECK(floatBits(sR) == floatBits(sdtune::PsolaVoice::readCatmullRomForTest(ringR, pos)));
+    };
+
+    // Sweep including negative positions and ring wrap boundaries.
+    for (double pos = -200.5; pos < static_cast<double>(ringSize) + 200.0; pos += 0.37)
+        checkPos(pos);
+    for (double pos : { -1.0, -0.5, 0.0, 0.5, 1.0, 32766.5, 32767.0, 32767.999,
+                        32768.0, 32768.5, 65536.25, -32768.5, 100000.75 })
+        checkPos(pos);
+
+    std::cout << "  [OK] Catmull-Rom stereo read is bit-identical to the per-channel reference\n";
+}
+
+struct TwoVoiceOutput
+{
+    std::vector<float> v1L, v1R, v2L, v2R;
+    bool allFinite = true;
+    double v1RmsDbMeasure = -96.0;
+    double v2RmsDbMeasure = -96.0;
+    double v1FreqMeasure = 0.0;
+    double v2FreqMeasure = 0.0;
+};
+
+// Two detector-driven voices. muteMode: 0 = never muted,
+// 1 = voice2 muted, 2 = both muted (mute window [muteStart, muteEnd)).
+// Default timeline: 220 Hz (0-0.5 s), silence (0.5-0.65 s), 330 Hz
+// (0.65-1.2 s); measure window 0.35-0.5 s. The full output is returned
+// for bitwise comparison.
+TwoVoiceOutput runTwoVoices(bool shared, int muteMode,
+                            double muteStart = 0.15, double muteEnd = 0.30,
+                            double totalSec = 1.2,
+                            double measureStart = 0.35, double measureEnd = 0.5,
+                            double freqSwitchSec = 0.5, bool silenceGap = true)
+{
+    const double sr = 48000.0;
+    const int latency = 768;
+    sdtune::DcBlocker dc;
+    sdtune::PitchDetector pd;
+    sdtune::PitchDetector outPd1, outPd2;
+    sdtune::PsolaVoice v1, v2;
+    sdtune::EpochTracker sharedTracker;
+    if (shared)
+    {
+        v1.setSharedEpochTracker(&sharedTracker);
+        v2.setSharedEpochTracker(&sharedTracker);
+    }
+    dc.prepare(sr);
+    pd.prepare(sr);
+    outPd1.prepare(sr);
+    outPd2.prepare(sr);
+    v1.prepare(sr, latency);
+    v2.prepare(sr, latency);
+
+    std::vector<float> inRingL(sdtune::PitchDetector::kInputRingSize, 0.0f);
+    std::vector<float> inRingR(sdtune::PitchDetector::kInputRingSize, 0.0f);
+
+    TwoVoiceOutput out;
+    const int totalSamples = static_cast<int>(sr * totalSec);
+    out.v1L.reserve(static_cast<size_t>(totalSamples));
+    out.v1R.reserve(static_cast<size_t>(totalSamples));
+    out.v2L.reserve(static_cast<size_t>(totalSamples));
+    out.v2R.reserve(static_cast<size_t>(totalSamples));
+
+    double phase = 0.0;
+    int unvoicedCnt = 99999;
+    const int resetThresh = static_cast<int>(std::round(sr * 0.050));
+    double sumSq1 = 0.0, sumSq2 = 0.0;
+    int cntM = 0;
+    double sumF1 = 0.0, sumF2 = 0.0;
+    int cntF1 = 0, cntF2 = 0;
+
+    for (int64_t nWrite = 0; nWrite < totalSamples; ++nWrite)
+    {
+        const double tSec = static_cast<double>(nWrite) / sr;
+        const double freq = (tSec < freqSwitchSec) ? 220.0 : 330.0;
+        const bool silent = silenceGap && (tSec >= freqSwitchSec && tSec < freqSwitchSec + 0.15);
+        const bool muted = (tSec >= muteStart && tSec < muteEnd);
+
+        float sL = 0.0f, sR = 0.0f;
+        if (!silent)
+        {
+            sL = static_cast<float>(0.55 * std::sin(phase) + 0.25 * std::sin(2.0 * phase)
+                                    + 0.12 * std::sin(3.0 * phase) + 0.05 * std::sin(4.0 * phase));
+            sR = static_cast<float>(0.45 * std::sin(phase + 0.3) + 0.20 * std::sin(2.0 * phase + 0.1)
+                                    + 0.08 * std::sin(3.0 * phase));
+        }
+        dc.processSample(sL, sR);
+
+        const size_t wSlot = static_cast<size_t>(nWrite & sdtune::PitchDetector::kInputRingMask);
+        inRingL[wSlot] = sL;
+        inRingR[wSlot] = sR;
+
+        pd.pushSample(0.5f * (sL + sR), nWrite);
+        const auto& pr = pd.getLastResult();
+
+        if (!pr.voiced) ++unvoicedCnt;
+        else            unvoicedCnt = 0;
+        const bool shouldReset = (unvoicedCnt >= resetThresh);
+
+        const float midi1 = sdtune::TargetResolver::hzToMidi(static_cast<float>(freq), 440.0f) + 5.0f;
+        const float midi2 = sdtune::TargetResolver::hzToMidi(static_cast<float>(freq), 440.0f) - 7.0f;
+        const bool skip1 = muted && muteMode == 2;
+        const bool skip2 = muted && muteMode >= 1;
+
+        const int64_t nRef = nWrite - static_cast<int64_t>(latency);
+        float o1L = 0.0f, o1R = 0.0f, o2L = 0.0f, o2R = 0.0f;
+        v1.processSample(nRef, nWrite, pd.getBpfRing(), inRingL, inRingR,
+                         pr.f0Hz, pr.voiced, shouldReset,
+                         midi1, 440.0f, 2.0f, true, skip1, pr.voiced, o1L, o1R);
+        v2.processSample(nRef, nWrite, pd.getBpfRing(), inRingL, inRingR,
+                         pr.f0Hz, pr.voiced, shouldReset,
+                         midi2, 440.0f, -3.0f, false, skip2, pr.voiced, o2L, o2R);
+
+        if (!std::isfinite(o1L) || !std::isfinite(o1R) || !std::isfinite(o2L) || !std::isfinite(o2R))
+            out.allFinite = false;
+        out.v1L.push_back(o1L); out.v1R.push_back(o1R);
+        out.v2L.push_back(o2L); out.v2R.push_back(o2R);
+
+        const bool hop1 = outPd1.pushSample(o1L, nWrite);
+        const bool hop2 = outPd2.pushSample(o2L, nWrite);
+        if (tSec >= measureStart && tSec < measureEnd)
+        {
+            sumSq1 += static_cast<double>(o1L * o1L);
+            sumSq2 += static_cast<double>(o2L * o2L);
+            ++cntM;
+            if (hop1 && outPd1.getLastResult().voiced) { sumF1 += outPd1.getLastResult().f0Hz; ++cntF1; }
+            if (hop2 && outPd2.getLastResult().voiced) { sumF2 += outPd2.getLastResult().f0Hz; ++cntF2; }
+        }
+
+        phase += kTwoPi * freq / sr;
+        if (phase >= kTwoPi) phase -= kTwoPi;
+    }
+
+    out.v1RmsDbMeasure = 20.0 * std::log10(std::max(std::sqrt(sumSq1 / std::max(1, cntM)), 1.0e-6));
+    out.v2RmsDbMeasure = 20.0 * std::log10(std::max(std::sqrt(sumSq2 / std::max(1, cntM)), 1.0e-6));
+    out.v1FreqMeasure = (cntF1 > 0) ? sumF1 / cntF1 : 0.0;
+    out.v2FreqMeasure = (cntF2 > 0) ? sumF2 / cntF2 : 0.0;
+    return out;
+}
+
+void checkBitwiseEqual(const std::vector<float>& a, const std::vector<float>& b)
+{
+    CHECK(a.size() == b.size());
+    for (size_t i = 0; i < a.size(); ++i)
+        CHECK(floatBits(a[i]) == floatBits(b[i]));
+}
+
+void testSharedEpochBitIdenticalAlwaysActive()
+{
+    const auto indep  = runTwoVoices(false, 0);
+    const auto shared = runTwoVoices(true, 0);
+    CHECK(indep.allFinite && shared.allFinite);
+    checkBitwiseEqual(indep.v1L, shared.v1L);
+    checkBitwiseEqual(indep.v1R, shared.v1R);
+    checkBitwiseEqual(indep.v2L, shared.v2L);
+    checkBitwiseEqual(indep.v2R, shared.v2R);
+    std::cout << "  [OK] Shared EpochTracker output is bit-identical with both voices always active\n";
+}
+
+void testSharedEpochUnmuteJoin()
+{
+    // Voice2 muted 0.15-0.30 s: voice1 must be unaffected by sharing
+    // (bit-identical to the independent run with the same mute), and
+    // voice2 must join the ongoing chain and produce the target pitch
+    // after unmute.
+    const auto indepMute  = runTwoVoices(false, 1);
+    const auto sharedMute = runTwoVoices(true, 1);
+    CHECK(sharedMute.allFinite);
+    checkBitwiseEqual(indepMute.v1L, sharedMute.v1L);
+    checkBitwiseEqual(indepMute.v1R, sharedMute.v1R);
+
+    const double expV2 = 220.0 * std::pow(2.0, -7.0 / 12.0);
+    CHECK(sharedMute.v2RmsDbMeasure > -20.0);
+    CHECK(std::abs(sharedMute.v2FreqMeasure - expV2) / expV2 < 0.02);
+    std::cout << "  [OK] Unmute joins ongoing epoch chain: v2 RMS=" << sharedMute.v2RmsDbMeasure
+              << " dBFS, f0=" << sharedMute.v2FreqMeasure << " Hz (exp " << expV2 << ")\n";
+
+    // Both voices muted 0.15-0.30 s: the chain freezes; on unmute the
+    // tracker catches up and both voices recover.
+    const auto sharedBothMute = runTwoVoices(true, 2);
+    CHECK(sharedBothMute.allFinite);
+    const double expV1 = 220.0 * std::pow(2.0, 5.0 / 12.0);
+    CHECK(sharedBothMute.v1RmsDbMeasure > -20.0);
+    CHECK(std::abs(sharedBothMute.v1FreqMeasure - expV1) / expV1 < 0.02);
+    CHECK(sharedBothMute.v2RmsDbMeasure > -20.0);
+    CHECK(std::abs(sharedBothMute.v2FreqMeasure - expV2) / expV2 < 0.02);
+    std::cout << "  [OK] Both-muted freeze recovers: v1 f0=" << sharedBothMute.v1FreqMeasure
+              << " Hz, v2 f0=" << sharedBothMute.v2FreqMeasure << " Hz\n";
+}
+
+void testSharedEpochLongMuteCatchUp()
+{
+    // Both voices muted for 3 s while voiced (no centralized reset, so
+    // the shared chain goes stale). On unmute the tracker must catch up
+    // and both voices must recover the target pitch.
+    const auto out = runTwoVoices(true, 2, 0.3, 3.3, 3.8, 3.5, 3.8, 3.3, false);
+    CHECK(out.allFinite);
+    const double expV1 = 330.0 * std::pow(2.0, 5.0 / 12.0);
+    const double expV2 = 330.0 * std::pow(2.0, -7.0 / 12.0);
+    CHECK(out.v1RmsDbMeasure > -20.0);
+    CHECK(std::abs(out.v1FreqMeasure - expV1) / expV1 < 0.02);
+    CHECK(out.v2RmsDbMeasure > -20.0);
+    CHECK(std::abs(out.v2FreqMeasure - expV2) / expV2 < 0.02);
+    std::cout << "  [OK] Long both-muted catch-up recovers: v1 f0=" << out.v1FreqMeasure
+              << " Hz, v2 f0=" << out.v2FreqMeasure << " Hz\n";
+}
+
 void testEpochResetContinuity()
 {
     sdtune::PsolaVoice voice;
@@ -197,6 +465,10 @@ int main()
 {
     std::cout << "Running PsolaVoiceTest...\n";
     testNormalizedOlaFlatnessAndShifts();
+    testCatmullRomStereoBitIdentical();
+    testSharedEpochBitIdenticalAlwaysActive();
+    testSharedEpochUnmuteJoin();
+    testSharedEpochLongMuteCatchUp();
     testEpochResetContinuity();
     std::cout << "All PsolaVoiceTest checks PASSED.\n";
     return 0;

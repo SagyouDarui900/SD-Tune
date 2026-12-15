@@ -211,6 +211,11 @@ void SDTuneAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBloc
     dcBlocker.prepare(currentSampleRate);
     pitchDetector.prepare(currentSampleRate);
     targetResolver.prepare(currentSampleRate);
+    // Both voices share one EpochTracker: they receive identical
+    // (nRef, nWrite, bpfRing, f0Hz, voiced, shouldResetEpoch) inputs, so
+    // the epoch peak search runs once per sample instead of twice.
+    tone1Voice.setSharedEpochTracker(&epochTracker);
+    tone2Voice.setSharedEpochTracker(&epochTracker);
     tone1Voice.prepare(currentSampleRate, currentLatencySamples);
     tone2Voice.prepare(currentSampleRate, currentLatencySamples);
     safetyLimiter.prepare(currentSampleRate);
@@ -420,8 +425,16 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
             ++midiIt;
         }
 
-        const float rawInL = chL[i];
-        const float rawInR = chR[i];
+        float rawInL = chL[i];
+        float rawInR = chR[i];
+
+        // Non-finite input guard: a NaN/Inf sample would otherwise poison
+        // the DcBlocker state and the PitchDetector biquad states, which
+        // never recover on their own (the SafetyLimiter would then zero
+        // every output sample permanently). Zero non-finite samples here,
+        // before any stateful processing, as processBlockBypassed does.
+        if (!std::isfinite(rawInL)) rawInL = 0.0f;
+        if (!std::isfinite(rawInR)) rawInR = 0.0f;
 
         // Module 0: 5.0 Hz Input DC Blocker
         float dcL = rawInL;

@@ -11,297 +11,69 @@ namespace sdtune
 {
 
 /**
- * Module 4: Peak-Sync TD-PSOLA Engine with Normalized OLA & 4-pt Catmull-Rom Formant Resampling
+ * Native-rate EPOCH pitch-mark tracker on the BPF signal.
  *
- * - Native-rate EPOCH pitch-mark tracking on BPF signal (no decimation jitter)
- * - Shared m_corrected base + voice-specific Trans (immediate) / Fine / Shift / Presv
- * - Initial EPOCH established in [n_ref - 1.20*T0, n_ref - 0.80*T0], tracked forward in [p_{k-1} + 0.80*T0, p_{k-1} + 1.20*T0]
- * - Centralized reset via shouldResetEpoch (sync'd with TargetResolver 50 ms threshold)
- * - Catmull-Rom 4-point Hermite interpolation clamped safely within [n_ref - latency + 4, n_ref + latency - 4]
- * - Stereo phase-locked synthesis + Normalized OLA (safe 1e-3 weight floor)
+ * Extracted from PsolaVoice so that two voices receiving identical
+ * (nRef, nWrite, bpfRing, T0, voiced, shouldResetEpoch) inputs can share
+ * one tracker and run the peak search once per sample instead of twice.
+ * The per-sample update/reset entry points are idempotent for a given
+ * nWrite: the first caller performs the work, later callers for the same
+ * nWrite observe the result. Sharing therefore requires that all voices
+ * using one tracker are called with the same nWrite sequence and the
+ * same inputs per sample (true for tone1Voice / tone2Voice in
+ * PluginProcessor). A voice that does not call setSharedEpochTracker()
+ * uses its own internal tracker, which keeps standalone use unchanged.
+ *
+ * Epoch rules (unchanged from the per-voice implementation):
+ * - Initial EPOCH established in [n_ref - 1.20*T0, n_ref - 0.80*T0],
+ *   tracked forward in [p_{k-1} + 0.80*T0, p_{k-1} + 1.20*T0]
+ * - History holds the most recent kEpochHistoryLen marks, oldest to newest
  */
-class PsolaVoice
+class EpochTracker
 {
 public:
-    static constexpr int kOutputRingSize  = 32768; // 2^15
-    static constexpr int kOutputRingMask  = kOutputRingSize - 1;
     static constexpr int kEpochHistoryLen = 512;
-
-    PsolaVoice()
-    {
-        outRingL.assign(kOutputRingSize, 0.0f);
-        outRingR.assign(kOutputRingSize, 0.0f);
-        weightRing.assign(kOutputRingSize, 0.0f);
-        prepare(48000.0, 768);
-    }
-
-    void prepare(double sr, int latencySamplesIn) noexcept
-    {
-        sampleRate     = (sr > 0.0) ? sr : 44100.0;
-        latencySamples = std::max(64, latencySamplesIn);
-
-        // Build the Hann table now (message thread) so its function-
-        // local static initialization (guard + 4097 cos calls) never
-        // runs on the audio thread at the first grain.
-        (void)hannWindow(0.0f);
-
-        hMin = std::max(32, static_cast<int>(std::round(sampleRate * 0.0015)));
-        hMax = std::max(hMin + 1, static_cast<int>(std::round(sampleRate / 60.0)));
-
-        reset();
-    }
 
     void reset() noexcept
     {
-        std::fill(outRingL.begin(),   outRingL.end(),   0.0f);
-        std::fill(outRingR.begin(),   outRingR.end(),   0.0f);
-        std::fill(weightRing.begin(), weightRing.end(), 0.0f);
-
-        resetEpochState();
-        nextSynthTime = 0.0;
-        lastValidT0   = sampleRate / 220.0;
-        toutCacheValid = false;
-        cachedStepT0 = -1.0;
+        validEpoch      = false;
+        epochWriteIdx   = 0;
+        epochCount      = 0;
+        cachedStepT0    = -1.0;
+        lastResetStamp  = kNoStamp;
+        lastUpdateStamp = kNoStamp;
     }
 
-    void resetEpochState() noexcept
+    // Idempotent per nWrite: only the first caller for a sample resets.
+    void resetForSample(int64_t nWrite) noexcept
     {
-        hasValidEpoch = false;
+        if (lastResetStamp == nWrite)
+            return;
+        lastResetStamp = nWrite;
+        validEpoch = false;
         epochWriteIdx = 0;
         epochCount    = 0;
+        // Keep lastUpdateStamp: a reset followed by an update in the same
+        // sample must still run the update, and lastUpdateStamp cannot
+        // equal nWrite yet at the first call for this sample.
     }
 
-    void processSample(int64_t nRef,
-                       int64_t nWrite,
-                       const std::vector<float>& bpfRing,
-                       const std::vector<float>& inRingL,
-                       const std::vector<float>& inRingR,
-                       float f0Hz,
-                       bool voiced,
-                       bool shouldResetEpoch,
-                       float targetVoiceMidi,
-                       float calibHz,
-                       float formantShiftSt,
-                       bool presvOn,
-                       bool skipSynthesisLoop,
-                       bool allowNewGrains,
-                       float& outL,
-                       float& outR) noexcept
+    // Idempotent per nWrite: only the first caller for a sample updates.
+    void updateForSample(int64_t nRef, int64_t nWrite, const std::vector<float>& bpfRing, double T0) noexcept
     {
-        if (shouldResetEpoch)
-            resetEpochState();
-
-        const size_t outSlot = static_cast<size_t>(nRef & kOutputRingMask);
-
-        if (skipSynthesisLoop)
-        {
-            // Voice is fully muted & smoothed; clear output slot and reset epoch so unmuting starts fresh
-            resetEpochState();
-            outRingL[outSlot]   = 0.0f;
-            outRingR[outSlot]   = 0.0f;
-            weightRing[outSlot] = 0.0f;
-            outL = 0.0f;
-            outR = 0.0f;
+        if (lastUpdateStamp == nWrite)
             return;
-        }
-
-        if (voiced && f0Hz > 0.0f)
-        {
-            const double clampedF0 = std::clamp(static_cast<double>(f0Hz),
-                                                PitchDetector::kMinFreqHz,
-                                                PitchDetector::kMaxFreqHz);
-            lastValidT0 = sampleRate / clampedF0;
-        }
-
-        const double T0 = lastValidT0;
-
-        // Target period T_out from m_voice & immediate Calib.
-        // M1: Tout / alphaFmt are pure functions of the inputs below, so they
-        // are cached and recomputed only when an input changes. In steady
-        // state (f0Hz changes only per hop, parameters settled) this removes
-        // the per-sample pow calls entirely.
-        double Tout = 0.0;
-        double alphaFmt = 0.0;
-        if (!toutCacheValid
-            || targetVoiceMidi != cachedTargetVoiceMidi
-            || calibHz != cachedCalibHz
-            || formantShiftSt != cachedFormantShiftSt
-            || presvOn != cachedPresvOn
-            || T0 != cachedT0)
-        {
-            const double safeCalib = std::clamp(static_cast<double>(calibHz), 430.0, 450.0);
-            const double fVoice = std::clamp(
-                safeCalib * std::pow(2.0, (static_cast<double>(targetVoiceMidi) - 69.0) / 12.0),
-                16.0, 6000.0);
-            Tout = sampleRate / fVoice;
-
-            const double shiftRatio = std::pow(2.0, static_cast<double>(formantShiftSt) / 12.0);
-            alphaFmt = presvOn ? shiftRatio : ((T0 / Tout) * shiftRatio);
-
-            cachedTout = Tout;
-            cachedAlphaFmt = alphaFmt;
-            cachedTargetVoiceMidi = targetVoiceMidi;
-            cachedCalibHz = calibHz;
-            cachedFormantShiftSt = formantShiftSt;
-            cachedPresvOn = presvOn;
-            cachedT0 = T0;
-            toutCacheValid = true;
-        }
-        else
-        {
-            Tout = cachedTout;
-            alphaFmt = cachedAlphaFmt;
-        }
-
-        // Grain half-length H: clamp(round(min(T0, Tout)), H_min, H_max)
-        // Ensures 2-grain overlap without destructive phase cancellation at +12 st and clean separation at -12 st
-        const double desiredH = std::min(T0, Tout);
-        const int H = std::clamp(static_cast<int>(std::round(desiredH)), hMin, hMax);
-
-        // 1. Maintain native-rate EPOCH marks up to nWrite - 4
-        if (voiced)
-            updateEpochs(nRef, nWrite, bpfRing, T0);
-
-        if (hasValidEpoch && allowNewGrains)
-        {
-            // Advance synthesis cursor cleanly up to current window
-            while (nextSynthTime + static_cast<double>(H) < static_cast<double>(nRef))
-                nextSynthTime += Tout;
-
-            const double horizon = static_cast<double>(nRef) + static_cast<double>(H);
-            int safetyGrains = 0;
-
-            const double minSafePos = static_cast<double>(nRef - static_cast<int64_t>(latencySamples) + 4);
-            const double maxSafePos = static_cast<double>(nRef + static_cast<int64_t>(latencySamples) - 4);
-            const double grainSpan = std::ceil(static_cast<double>(H) * alphaFmt);
-
-            int64_t minSafeEpoch = static_cast<int64_t>(std::ceil(minSafePos + grainSpan));
-            int64_t maxSafeEpoch = static_cast<int64_t>(std::floor(maxSafePos - grainSpan));
-            if (minSafeEpoch > maxSafeEpoch)
-            {
-                minSafeEpoch = static_cast<int64_t>(std::round((minSafePos + maxSafePos) * 0.5));
-                maxSafeEpoch = minSafeEpoch;
-            }
-
-            while (nextSynthTime < horizon && safetyGrains < 16)
-            {
-                const int64_t epochPk = findClosestEpoch(nextSynthTime, minSafeEpoch, maxSafeEpoch);
-                synthesizeGrain(nRef, epochPk, nextSynthTime, H, alphaFmt, inRingL, inRingR);
-                nextSynthTime += Tout;
-                ++safetyGrains;
-            }
-        }
-
-        // 2. Normalized OLA readout & ring slot consume-clear
-        // Normalize overlaps where weightSum > 1.0, preserve natural Hann taper on downward shifts (weightSum < 1.0)
-        const float wSum = weightRing[outSlot];
-        if (wSum > 1.0e-3f)
-        {
-            const float invW = 1.0f / std::max(wSum, 1.0f);
-            outL = outRingL[outSlot] * invW;
-            outR = outRingR[outSlot] * invW;
-        }
-        else
-        {
-            outL = 0.0f;
-            outR = 0.0f;
-        }
-
-        outRingL[outSlot]   = 0.0f;
-        outRingR[outSlot]   = 0.0f;
-        weightRing[outSlot] = 0.0f;
+        lastUpdateStamp = nWrite;
+        updateEpochs(nRef, nWrite, bpfRing, T0);
     }
 
-    bool getHasValidEpoch() const noexcept { return hasValidEpoch; }
-    int getLatestHForTest(double f0Hz, double outHz) const noexcept
-    {
-        const double T0 = sampleRate / std::clamp(f0Hz, 65.0, 1400.0);
-        const double Tout = sampleRate / std::clamp(outHz, 16.0, 6000.0);
-        return std::clamp(static_cast<int>(std::round(std::min(T0, Tout))), hMin, hMax);
-    }
+    bool updatedForSample(int64_t nWrite) const noexcept { return lastUpdateStamp == nWrite; }
+    bool hasValidEpoch() const noexcept { return validEpoch; }
 
-private:
-    static int64_t findPeakInWindow(const std::vector<float>& bpfRing, int64_t startPos, int64_t endPos) noexcept
-    {
-        int64_t bestPos = startPos;
-        float bestVal = bpfRing[static_cast<size_t>(startPos & PitchDetector::kInputRingMask)];
-
-        for (int64_t idx = startPos + 1; idx <= endPos; ++idx)
-        {
-            const float v = bpfRing[static_cast<size_t>(idx & PitchDetector::kInputRingMask)];
-            if (v > bestVal)
-            {
-                bestVal = v;
-                bestPos = idx;
-            }
-        }
-        return bestPos;
-    }
-
-    void pushEpoch(int64_t pos) noexcept
-    {
-        epochs[static_cast<size_t>(epochWriteIdx)] = pos;
-        epochWriteIdx = (epochWriteIdx + 1) % kEpochHistoryLen;
-        if (epochCount < kEpochHistoryLen)
-            ++epochCount;
-    }
-
-    int64_t getLatestEpoch() const noexcept
-    {
-        const int idx = (epochWriteIdx + kEpochHistoryLen - 1) % kEpochHistoryLen;
-        return epochs[static_cast<size_t>(idx)];
-    }
-
-    void updateEpochs(int64_t nRef, int64_t nWrite, const std::vector<float>& bpfRing, double T0) noexcept
-    {
-        const int64_t minRingValid = nWrite - static_cast<int64_t>(PitchDetector::kInputRingSize) + 8;
-        const int64_t maxSearchPos = nWrite - 4;
-
-        // L3: the step bounds are pure functions of T0; recompute only when
-        // T0 changes (f0Hz updates at most once per hop).
-        if (T0 != cachedStepT0)
-        {
-            cachedStepLo = static_cast<int64_t>(std::llround(0.80 * T0));
-            cachedStepHi = static_cast<int64_t>(std::llround(1.20 * T0));
-            cachedStepT0 = T0;
-        }
-
-        if (!hasValidEpoch)
-        {
-            int64_t sLo = nRef - cachedStepHi;
-            int64_t sHi = nRef - cachedStepLo;
-            sLo = std::clamp(sLo, minRingValid, maxSearchPos);
-            sHi = std::clamp(sHi, sLo, maxSearchPos);
-
-            const int64_t p0 = findPeakInWindow(bpfRing, sLo, sHi);
-            pushEpoch(p0);
-            hasValidEpoch = true;
-            nextSynthTime = static_cast<double>(p0);
-        }
-
-        const int64_t minStep = std::max<int64_t>(4, cachedStepLo);
-        const int64_t maxStep = std::max<int64_t>(minStep + 2, cachedStepHi);
-
-        int safety = 0;
-        while (safety < 256)
-        {
-            const int64_t prev = getLatestEpoch();
-            const int64_t nextLo = prev + minStep;
-            const int64_t nextHi = prev + maxStep;
-            if (nextHi > maxSearchPos)
-                break;
-
-            const int64_t clampedLo = std::max(nextLo, minRingValid);
-            const int64_t pk = findPeakInWindow(bpfRing, clampedLo, nextHi);
-            pushEpoch(pk);
-            ++safety;
-        }
-    }
-
-    // L2: binary search over the monotonically increasing epochs (logical
-    // order oldest -> newest). Returns exactly what the previous
-    // newest-first linear scan returned: the closest epoch inside
-    // [minSafeEpoch, maxSafeEpoch], with the newer epoch winning a tie.
+    // Closest epoch to targetTime within [minSafeEpoch, maxSafeEpoch],
+    // with the newer epoch winning a tie. Binary search over the
+    // monotonically increasing epochs (logical order oldest -> newest);
+    // returns exactly what a newest-first linear scan would return.
     int64_t findClosestEpoch(double targetTime, int64_t minSafeEpoch, int64_t maxSafeEpoch) const noexcept
     {
         if (epochCount <= 0)
@@ -377,6 +149,399 @@ private:
         return bestEpoch;
     }
 
+    // Closest epoch to targetTime over the whole history. Used when a
+    // voice (re)joins the chain: on a freshly seeded chain the closest
+    // epoch to nRef - T0 is exactly the seed epoch, so a voice that was
+    // active at seed time starts its synthesis cursor at the same place
+    // as the former per-voice implementation.
+    int64_t findClosestEpochTo(double targetTime) const noexcept
+    {
+        if (epochCount <= 0)
+            return static_cast<int64_t>(std::llround(targetTime));
+
+        int pOldest = epochWriteIdx - epochCount;
+        if (pOldest < 0)
+            pOldest += kEpochHistoryLen;
+        const int64_t oldest = epochs[static_cast<size_t>(pOldest)];
+        return findClosestEpoch(targetTime, oldest, getLatestEpoch());
+    }
+
+private:
+    static constexpr int64_t kNoStamp = INT64_MIN;
+
+    static int64_t findPeakInWindow(const std::vector<float>& bpfRing, int64_t startPos, int64_t endPos) noexcept
+    {
+        int64_t bestPos = startPos;
+        float bestVal = bpfRing[static_cast<size_t>(startPos & PitchDetector::kInputRingMask)];
+
+        for (int64_t idx = startPos + 1; idx <= endPos; ++idx)
+        {
+            const float v = bpfRing[static_cast<size_t>(idx & PitchDetector::kInputRingMask)];
+            if (v > bestVal)
+            {
+                bestVal = v;
+                bestPos = idx;
+            }
+        }
+        return bestPos;
+    }
+
+    void pushEpoch(int64_t pos) noexcept
+    {
+        epochs[static_cast<size_t>(epochWriteIdx)] = pos;
+        epochWriteIdx = (epochWriteIdx + 1) % kEpochHistoryLen;
+        if (epochCount < kEpochHistoryLen)
+            ++epochCount;
+    }
+
+    int64_t getLatestEpoch() const noexcept
+    {
+        const int idx = (epochWriteIdx + kEpochHistoryLen - 1) % kEpochHistoryLen;
+        return epochs[static_cast<size_t>(idx)];
+    }
+
+    void updateEpochs(int64_t nRef, int64_t nWrite, const std::vector<float>& bpfRing, double T0) noexcept
+    {
+        const int64_t minRingValid = nWrite - static_cast<int64_t>(PitchDetector::kInputRingSize) + 8;
+        const int64_t maxSearchPos = nWrite - 4;
+
+        // L3: the step bounds are pure functions of T0; recompute only when
+        // T0 changes (f0Hz updates at most once per hop).
+        if (T0 != cachedStepT0)
+        {
+            cachedStepLo = static_cast<int64_t>(std::llround(0.80 * T0));
+            cachedStepHi = static_cast<int64_t>(std::llround(1.20 * T0));
+            cachedStepT0 = T0;
+        }
+
+        if (!validEpoch)
+        {
+            int64_t sLo = nRef - cachedStepHi;
+            int64_t sHi = nRef - cachedStepLo;
+            sLo = std::clamp(sLo, minRingValid, maxSearchPos);
+            sHi = std::clamp(sHi, sLo, maxSearchPos);
+
+            const int64_t p0 = findPeakInWindow(bpfRing, sLo, sHi);
+            pushEpoch(p0);
+            validEpoch = true;
+        }
+
+        const int64_t minStep = std::max<int64_t>(4, cachedStepLo);
+        const int64_t maxStep = std::max<int64_t>(minStep + 2, cachedStepHi);
+
+        int safety = 0;
+        while (safety < 256)
+        {
+            const int64_t prev = getLatestEpoch();
+            const int64_t nextLo = prev + minStep;
+            const int64_t nextHi = prev + maxStep;
+            if (nextHi > maxSearchPos)
+                break;
+
+            const int64_t clampedLo = std::max(nextLo, minRingValid);
+            const int64_t pk = findPeakInWindow(bpfRing, clampedLo, nextHi);
+            pushEpoch(pk);
+            ++safety;
+        }
+    }
+
+    std::array<int64_t, kEpochHistoryLen> epochs {};
+    int  epochWriteIdx = 0;
+    int  epochCount    = 0;
+    bool validEpoch = false;
+
+    int64_t lastResetStamp  = kNoStamp;
+    int64_t lastUpdateStamp = kNoStamp;
+
+    // L3: cached epoch step bounds (pure functions of T0).
+    double  cachedStepT0 = -1.0;
+    int64_t cachedStepLo = 0;
+    int64_t cachedStepHi = 0;
+};
+
+/**
+ * Module 4: Peak-Sync TD-PSOLA Engine with Normalized OLA & 4-pt Catmull-Rom Formant Resampling
+ *
+ * - Native-rate EPOCH pitch-mark tracking on BPF signal (no decimation jitter),
+ *   via EpochTracker (shareable between voices; see EpochTracker above)
+ * - Shared m_corrected base + voice-specific Trans (immediate) / Fine / Shift / Presv
+ * - Centralized reset via shouldResetEpoch (sync'd with TargetResolver 50 ms threshold)
+ * - Catmull-Rom 4-point Hermite interpolation clamped safely within [n_ref - latency + 4, n_ref + latency - 4]
+ * - Stereo phase-locked synthesis + Normalized OLA (safe 1e-3 weight floor)
+ *
+ * Epoch chain joining: a voice holds a per-voice synthesis cursor
+ * (nextSynthTime) and a joined flag. When the tracker holds a valid,
+ * current chain and the voice is not joined (fresh seed, centralized
+ * reset, or unmute), the voice joins at the epoch closest to nRef - T0.
+ * On a fresh seed that is exactly the seed epoch, so a continuously
+ * active voice behaves bit-identically to the former per-voice tracker.
+ * A muted voice detaches without resetting the shared chain; on unmute
+ * it joins the ongoing chain instead of re-seeding, which can shift
+ * grain placement by less than one period right after unmute.
+ */
+class PsolaVoice
+{
+public:
+    static constexpr int kOutputRingSize  = 32768; // 2^15
+    static constexpr int kOutputRingMask  = kOutputRingSize - 1;
+    static constexpr int kEpochHistoryLen = EpochTracker::kEpochHistoryLen;
+
+    PsolaVoice()
+    {
+        outRingL.assign(kOutputRingSize, 0.0f);
+        outRingR.assign(kOutputRingSize, 0.0f);
+        weightRing.assign(kOutputRingSize, 0.0f);
+        prepare(48000.0, 768);
+    }
+
+    // Share one EpochTracker between voices. Pass nullptr to return to
+    // the internal tracker. Call before prepare().
+    void setSharedEpochTracker(EpochTracker* shared) noexcept
+    {
+        tracker = (shared != nullptr) ? shared : &internalTracker;
+        epochJoined = false;
+    }
+
+    void prepare(double sr, int latencySamplesIn) noexcept
+    {
+        sampleRate     = (sr > 0.0) ? sr : 44100.0;
+        latencySamples = std::max(64, latencySamplesIn);
+
+        // Build the Hann table now (message thread) so its function-
+        // local static initialization (guard + 4097 cos calls) never
+        // runs on the audio thread at the first grain.
+        (void)hannWindow(0.0f);
+
+        hMin = std::max(32, static_cast<int>(std::round(sampleRate * 0.0015)));
+        hMax = std::max(hMin + 1, static_cast<int>(std::round(sampleRate / 60.0)));
+
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        std::fill(outRingL.begin(),   outRingL.end(),   0.0f);
+        std::fill(outRingR.begin(),   outRingR.end(),   0.0f);
+        std::fill(weightRing.begin(), weightRing.end(), 0.0f);
+
+        resetEpochState();
+        nextSynthTime = 0.0;
+        lastValidT0   = sampleRate / 220.0;
+        toutCacheValid = false;
+    }
+
+    // Full epoch reset: clears the (possibly shared) tracker chain and
+    // detaches this voice. Used by prepare/reset and while host-bypassed,
+    // where the chain must start clean on unbypass.
+    void resetEpochState() noexcept
+    {
+        tracker->reset();
+        epochJoined = false;
+    }
+
+    void processSample(int64_t nRef,
+                       int64_t nWrite,
+                       const std::vector<float>& bpfRing,
+                       const std::vector<float>& inRingL,
+                       const std::vector<float>& inRingR,
+                       float f0Hz,
+                       bool voiced,
+                       bool shouldResetEpoch,
+                       float targetVoiceMidi,
+                       float calibHz,
+                       float formantShiftSt,
+                       bool presvOn,
+                       bool skipSynthesisLoop,
+                       bool allowNewGrains,
+                       float& outL,
+                       float& outR) noexcept
+    {
+        // Centralized reset clears the shared chain even if this voice is
+        // muted; resetForSample makes the second voice's call a no-op.
+        if (shouldResetEpoch)
+        {
+            tracker->resetForSample(nWrite);
+            epochJoined = false;
+        }
+
+        const size_t outSlot = static_cast<size_t>(nRef & kOutputRingMask);
+
+        if (skipSynthesisLoop)
+        {
+            // Voice is fully muted & smoothed; clear output slot and detach
+            // from the epoch chain (the shared chain keeps running for the
+            // other voice; this voice joins it again on unmute).
+            epochJoined = false;
+            outRingL[outSlot]   = 0.0f;
+            outRingR[outSlot]   = 0.0f;
+            weightRing[outSlot] = 0.0f;
+            outL = 0.0f;
+            outR = 0.0f;
+            return;
+        }
+
+        if (voiced && f0Hz > 0.0f)
+        {
+            const double clampedF0 = std::clamp(static_cast<double>(f0Hz),
+                                                PitchDetector::kMinFreqHz,
+                                                PitchDetector::kMaxFreqHz);
+            lastValidT0 = sampleRate / clampedF0;
+        }
+
+        const double T0 = lastValidT0;
+
+        // Target period T_out from m_voice & immediate Calib.
+        // M1: Tout / alphaFmt are pure functions of the inputs below, so they
+        // are cached and recomputed only when an input changes. In steady
+        // state (f0Hz changes only per hop, parameters settled) this removes
+        // the per-sample pow calls entirely.
+        double Tout = 0.0;
+        double alphaFmt = 0.0;
+        if (!toutCacheValid
+            || targetVoiceMidi != cachedTargetVoiceMidi
+            || calibHz != cachedCalibHz
+            || formantShiftSt != cachedFormantShiftSt
+            || presvOn != cachedPresvOn
+            || T0 != cachedT0)
+        {
+            const double safeCalib = std::clamp(static_cast<double>(calibHz), 430.0, 450.0);
+            const double fVoice = std::clamp(
+                safeCalib * std::pow(2.0, (static_cast<double>(targetVoiceMidi) - 69.0) / 12.0),
+                16.0, 6000.0);
+            Tout = sampleRate / fVoice;
+
+            const double shiftRatio = std::pow(2.0, static_cast<double>(formantShiftSt) / 12.0);
+            alphaFmt = presvOn ? shiftRatio : ((T0 / Tout) * shiftRatio);
+
+            cachedTout = Tout;
+            cachedAlphaFmt = alphaFmt;
+            cachedTargetVoiceMidi = targetVoiceMidi;
+            cachedCalibHz = calibHz;
+            cachedFormantShiftSt = formantShiftSt;
+            cachedPresvOn = presvOn;
+            cachedT0 = T0;
+            toutCacheValid = true;
+        }
+        else
+        {
+            Tout = cachedTout;
+            alphaFmt = cachedAlphaFmt;
+        }
+
+        // Grain half-length H: clamp(round(min(T0, Tout)), H_min, H_max)
+        // Ensures 2-grain overlap without destructive phase cancellation at +12 st and clean separation at -12 st
+        const double desiredH = std::min(T0, Tout);
+        const int H = std::clamp(static_cast<int>(std::round(desiredH)), hMin, hMax);
+
+        // 1. Maintain native-rate EPOCH marks up to nWrite - 4 (shared:
+        // only the first voice called for this nWrite runs the search)
+        if (voiced)
+            tracker->updateForSample(nRef, nWrite, bpfRing, T0);
+
+        // Join the chain once it is valid and current for this sample.
+        // Joining only on a current chain keeps a stale chain (both voices
+        // muted for a while) from placing the cursor far in the past; the
+        // update above first catches the chain up to nWrite - 4.
+        if (!epochJoined && tracker->hasValidEpoch() && tracker->updatedForSample(nWrite))
+        {
+            nextSynthTime = static_cast<double>(tracker->findClosestEpochTo(static_cast<double>(nRef) - T0));
+            epochJoined = true;
+        }
+
+        if (epochJoined && tracker->hasValidEpoch() && allowNewGrains)
+        {
+            // Advance synthesis cursor cleanly up to current window. The
+            // jump branch is reachable only when the cursor is far behind
+            // (joining after both voices were muted for a long time while
+            // the tracker catches up); in continuous operation the loop
+            // runs at most a couple of iterations, so the jump never
+            // changes the continuously-active output.
+            const double gap = static_cast<double>(nRef) - static_cast<double>(H) - nextSynthTime;
+            if (gap > 64.0 * Tout)
+                nextSynthTime += std::ceil(gap / Tout) * Tout;
+            while (nextSynthTime + static_cast<double>(H) < static_cast<double>(nRef))
+                nextSynthTime += Tout;
+
+            const double horizon = static_cast<double>(nRef) + static_cast<double>(H);
+            int safetyGrains = 0;
+
+            const double minSafePos = static_cast<double>(nRef - static_cast<int64_t>(latencySamples) + 4);
+            const double maxSafePos = static_cast<double>(nRef + static_cast<int64_t>(latencySamples) - 4);
+            const double grainSpan = std::ceil(static_cast<double>(H) * alphaFmt);
+
+            int64_t minSafeEpoch = static_cast<int64_t>(std::ceil(minSafePos + grainSpan));
+            int64_t maxSafeEpoch = static_cast<int64_t>(std::floor(maxSafePos - grainSpan));
+            if (minSafeEpoch > maxSafeEpoch)
+            {
+                minSafeEpoch = static_cast<int64_t>(std::round((minSafePos + maxSafePos) * 0.5));
+                maxSafeEpoch = minSafeEpoch;
+            }
+
+            while (nextSynthTime < horizon && safetyGrains < 16)
+            {
+                const int64_t epochPk = tracker->findClosestEpoch(nextSynthTime, minSafeEpoch, maxSafeEpoch);
+                synthesizeGrain(nRef, epochPk, nextSynthTime, H, alphaFmt, inRingL, inRingR);
+                nextSynthTime += Tout;
+                ++safetyGrains;
+            }
+        }
+
+        // 2. Normalized OLA readout & ring slot consume-clear
+        // Normalize overlaps where weightSum > 1.0, preserve natural Hann taper on downward shifts (weightSum < 1.0)
+        const float wSum = weightRing[outSlot];
+        if (wSum > 1.0e-3f)
+        {
+            const float invW = 1.0f / std::max(wSum, 1.0f);
+            outL = outRingL[outSlot] * invW;
+            outR = outRingR[outSlot] * invW;
+        }
+        else
+        {
+            outL = 0.0f;
+            outR = 0.0f;
+        }
+
+        outRingL[outSlot]   = 0.0f;
+        outRingR[outSlot]   = 0.0f;
+        weightRing[outSlot] = 0.0f;
+    }
+
+    bool getHasValidEpoch() const noexcept { return epochJoined && tracker->hasValidEpoch(); }
+    int getLatestHForTest(double f0Hz, double outHz) const noexcept
+    {
+        const double T0 = sampleRate / std::clamp(f0Hz, 65.0, 1400.0);
+        const double Tout = sampleRate / std::clamp(outHz, 16.0, 6000.0);
+        return std::clamp(static_cast<int>(std::round(std::min(T0, Tout))), hMin, hMax);
+    }
+
+    // Test access to the interpolation paths (bit-identity checks).
+    static float readCatmullRomForTest(const std::vector<float>& ring, double pos) noexcept
+    {
+        return readCatmullRom(ring, pos);
+    }
+    static void readCatmullRomStereoForTest(const std::vector<float>& ringL,
+                                            const std::vector<float>& ringR,
+                                            double pos, float& outL, float& outR) noexcept
+    {
+        readCatmullRomStereo(ringL, ringR, pos, outL, outR);
+    }
+
+private:
+    // Catmull-Rom polynomial evaluation for one channel. The coefficients
+    // depend on the channel's samples, so they cannot be shared between
+    // channels; the arithmetic (including evaluation order) is kept
+    // identical to the former per-channel readCatmullRom so the stereo
+    // path is bit-identical to two mono reads.
+    static float evalCatmullRom(float ym1, float y0, float y1, float y2, float t) noexcept
+    {
+        const float c0 = -0.5f * ym1 + 1.5f * y0 - 1.5f * y1 + 0.5f * y2;
+        const float c1 =         ym1 - 2.5f * y0 + 2.0f * y1 - 0.5f * y2;
+        const float c2 = -0.5f * ym1             + 0.5f * y1;
+        const float c3 =                      y0;
+
+        return ((c0 * t + c1) * t + c2) * t + c3;
+    }
+
     static float readCatmullRom(const std::vector<float>& ring, double pos) noexcept
     {
         const double fl = std::floor(pos);
@@ -388,12 +553,27 @@ private:
         const float y1  = ring[static_cast<size_t>((idx0 + 1) & PitchDetector::kInputRingMask)];
         const float y2  = ring[static_cast<size_t>((idx0 + 2) & PitchDetector::kInputRingMask)];
 
-        const float c0 = -0.5f * ym1 + 1.5f * y0 - 1.5f * y1 + 0.5f * y2;
-        const float c1 =         ym1 - 2.5f * y0 + 2.0f * y1 - 0.5f * y2;
-        const float c2 = -0.5f * ym1             + 0.5f * y1;
-        const float c3 =                      y0;
+        return evalCatmullRom(ym1, y0, y1, y2, t);
+    }
 
-        return ((c0 * t + c1) * t + c2) * t + c3;
+    // Stereo read sharing floor / index / t / ring slots between channels
+    // (the coefficient computation stays per channel). Bit-identical to
+    // readCatmullRom(inRingL, pos) + readCatmullRom(inRingR, pos).
+    static void readCatmullRomStereo(const std::vector<float>& ringL,
+                                     const std::vector<float>& ringR,
+                                     double pos, float& outL, float& outR) noexcept
+    {
+        const double fl = std::floor(pos);
+        const int64_t idx0 = static_cast<int64_t>(fl);
+        const float t = static_cast<float>(pos - fl);
+
+        const size_t sM1 = static_cast<size_t>((idx0 - 1) & PitchDetector::kInputRingMask);
+        const size_t s0  = static_cast<size_t>((idx0)     & PitchDetector::kInputRingMask);
+        const size_t s1  = static_cast<size_t>((idx0 + 1) & PitchDetector::kInputRingMask);
+        const size_t s2  = static_cast<size_t>((idx0 + 2) & PitchDetector::kInputRingMask);
+
+        outL = evalCatmullRom(ringL[sM1], ringL[s0], ringL[s1], ringL[s2], t);
+        outR = evalCatmullRom(ringR[sM1], ringR[s0], ringR[s1], ringR[s2], t);
     }
 
     // M5: Hann window table w(x) = 0.5 * (1 + cos(pi * x)), x in [-1, 1],
@@ -451,8 +631,8 @@ private:
             const double srcPos = std::clamp(static_cast<double>(epochPk) + d * alphaFmt,
                                              minSafePos, maxSafePos);
 
-            const float sL = readCatmullRom(inRingL, srcPos);
-            const float sR = readCatmullRom(inRingR, srcPos);
+            float sL = 0.0f, sR = 0.0f;
+            readCatmullRomStereo(inRingL, inRingR, srcPos, sL, sR);
 
             const size_t slot = static_cast<size_t>(idx & kOutputRingMask);
             outRingL[slot]   += w * sL;
@@ -470,10 +650,9 @@ private:
     std::vector<float> outRingR;
     std::vector<float> weightRing;
 
-    std::array<int64_t, kEpochHistoryLen> epochs {};
-    int  epochWriteIdx = 0;
-    int  epochCount    = 0;
-    bool hasValidEpoch = false;
+    EpochTracker  internalTracker;
+    EpochTracker* tracker = &internalTracker;
+    bool          epochJoined = false;
 
     double nextSynthTime = 0.0;
     double lastValidT0   = 218.1818;
@@ -487,11 +666,6 @@ private:
     float  cachedFormantShiftSt = 0.0f;
     bool   cachedPresvOn = false;
     double cachedT0 = 0.0;
-
-    // L3: cached epoch step bounds (pure functions of T0).
-    double  cachedStepT0 = -1.0;
-    int64_t cachedStepLo = 0;
-    int64_t cachedStepHi = 0;
 };
 
 } // namespace sdtune

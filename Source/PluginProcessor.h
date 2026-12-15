@@ -197,6 +197,7 @@ private:
     sdtune::DcBlocker      dcBlocker;
     sdtune::PitchDetector  pitchDetector;
     sdtune::TargetResolver targetResolver;
+    sdtune::EpochTracker   epochTracker; // shared by tone1Voice / tone2Voice (set in prepareToPlay)
     sdtune::PsolaVoice     tone1Voice;
     sdtune::PsolaVoice     tone2Voice;
     sdtune::SafetyLimiter  safetyLimiter;

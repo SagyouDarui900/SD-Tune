@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 #include "../Source/PluginProcessor.h"
@@ -350,6 +351,90 @@ void testStateAndPresetsAndScaleTransaction()
 
     std::cout << "  [OK] State serialization, presets, Scale transaction, & multi-rate end-to-end passed\n";
 }
+// P0-2 regression: non-finite input must not poison the DC blocker or
+// the pitch detector. After a NaN/Inf segment, finite input must produce
+// finite, non-silent output again and pitch detection must recover.
+void testNonFiniteInputRecovery()
+{
+    SDTuneAudioProcessor proc;
+    proc.prepareToPlay(48000.0, 256);
+    setParam(proc, "master_vol", 0.0f);
+    setParam(proc, "byp_level", 0.0f);
+    setParam(proc, "byp_pan", 0.0f);
+    setParam(proc, "t1_level", -60.0f);
+    setParam(proc, "t2_level", -60.0f);
+
+    juce::AudioBuffer<float> buf(2, 256);
+    juce::MidiBuffer midi;
+
+    double phase = 0.0;
+    const double inc = kTwoPi * 440.0 / 48000.0;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+
+    enum class Seg { Sine, NanBoth, InfBoth, NanLeft };
+    // Runs one segment; returns RMS of the last `rmsTailSamples` outputs.
+    auto runSegment = [&](Seg seg, double seconds, int rmsTailSamples)
+    {
+        const int total = static_cast<int>(48000.0 * seconds);
+        double sumSq = 0.0;
+        int cnt = 0;
+        for (int done = 0; done < total; done += 256)
+        {
+            for (int i = 0; i < 256; ++i)
+            {
+                const float sine = static_cast<float>(0.5 * std::sin(phase));
+                float l = sine, r = sine;
+                if (seg == Seg::NanBoth)  { l = nan;  r = nan; }
+                if (seg == Seg::InfBoth)  { l = inf;  r = -inf; }
+                if (seg == Seg::NanLeft)  { l = nan; }
+                buf.setSample(0, i, l);
+                buf.setSample(1, i, r);
+                phase += inc;
+                if (phase >= kTwoPi) phase -= kTwoPi;
+            }
+            proc.processBlock(buf, midi);
+            for (int i = 0; i < 256; ++i)
+            {
+                const float oL = buf.getSample(0, i);
+                const float oR = buf.getSample(1, i);
+                CHECK(std::isfinite(oL) && std::isfinite(oR));
+                if (done + i >= total - rmsTailSamples)
+                {
+                    sumSq += static_cast<double>(oL) * oL;
+                    ++cnt;
+                }
+            }
+        }
+        return std::sqrt(sumSq / std::max(1, cnt));
+    };
+
+    auto checkRecovered = [&](double rms)
+    {
+        // Bypass path: 0.5-amplitude sine at center pan -> RMS ~0.25.
+        // The lower bound proves the output is not stuck at silence.
+        CHECK(rms > 0.15 && rms < 0.4);
+        const auto pkt = proc.getLatestTelemetryPacket();
+        CHECK(pkt.voiced == 1);
+        CHECK(std::abs(pkt.pitchInMidi - 69.0f) < 1.0f);
+    };
+
+    runSegment(Seg::Sine, 0.3, 0);
+    {
+        const auto pkt = proc.getLatestTelemetryPacket();
+        CHECK(pkt.voiced == 1);
+        CHECK(std::abs(pkt.pitchInMidi - 69.0f) < 1.0f);
+    }
+
+    runSegment(Seg::NanBoth, 0.1, 0);
+    runSegment(Seg::InfBoth, 0.05, 0);
+    checkRecovered(runSegment(Seg::Sine, 0.5, 9600));
+
+    runSegment(Seg::NanLeft, 0.1, 0);
+    checkRecovered(runSegment(Seg::Sine, 0.5, 9600));
+
+    std::cout << "  [OK] NaN/Inf input recovery: finite, non-silent output and pitch detection restored\n";
+}
 } // namespace
 
 int main()
@@ -363,6 +448,7 @@ int main()
     testMidiLastNoteAndAllNotesOff();
     testEqualPowerPanLimiterAndMonoFallback();
     testStateAndPresetsAndScaleTransaction();
+    testNonFiniteInputRecovery();
 
     std::cout << "All IntegrationTest checks PASSED.\n";
     return 0;

@@ -76,6 +76,85 @@ void checkPitchAccuracy(double sr, double freqHz, double maxCentsErr)
               << " Hz -> max err = " << maxObservedErr << " cents\n";
 }
 
+// The RMS/HF energy sums in analyzeFrame use float 4-way partial sums.
+// Compare the reported rmsDb / zcr against a double-precision reference
+// computed from the exact samples pushed into the detector, and keep the
+// detected pitch within the 1.5-cent tolerance used by the accuracy tests.
+void checkMetricsMatchDoubleReference(double sr, double freqHz)
+{
+    sdtune::DcBlocker dc;
+    sdtune::PitchDetector pd;
+    dc.prepare(sr);
+    pd.prepare(sr);
+
+    const int totalSamples = static_cast<int>(sr * 0.3);
+    std::vector<float> history;
+    history.reserve(static_cast<size_t>(totalSamples));
+
+    double phase = 0.0;
+    const double phaseInc = kTwoPi * freqHz / sr;
+    int checked = 0;
+
+    for (int n = 0; n < totalSamples; ++n)
+    {
+        float sig = static_cast<float>(0.6 * std::sin(phase));
+        if (freqHz * 2.0 < sr * 0.4) sig += static_cast<float>(0.25 * std::sin(2.0 * phase));
+        if (freqHz * 3.0 < sr * 0.4) sig += static_cast<float>(0.10 * std::sin(3.0 * phase));
+
+        float r = sig;
+        dc.processSample(sig, r);
+        history.push_back(sig);
+        const bool hop = pd.pushSample(sig, n);
+
+        if (hop && n > static_cast<int>(sr * 0.1))
+        {
+            const auto& res = pd.getLastResult();
+            CHECK(res.voiced);
+            const double centErr = std::abs(1200.0 * std::log2(static_cast<double>(res.f0Hz) / freqHz));
+            CHECK(centErr <= 1.5);
+
+            // Replicate the analyzeFrame window in double precision.
+            const int latency = pd.getLatencySamples();
+            const int halfWin = std::min(latency - 4,
+                                         std::max(32, static_cast<int>(std::round(sr * 0.008))));
+            const int64_t nRef = static_cast<int64_t>(n) - latency;
+            const int64_t winStart = nRef - halfWin;
+            const int64_t winEnd = nRef + halfWin;
+            CHECK(winStart >= 0);
+            const int winLen = static_cast<int>(winEnd - winStart);
+
+            double sumSq = 0.0;
+            int crossings = 0;
+            for (int64_t idx = winStart; idx < winEnd; ++idx)
+            {
+                const float v = history[static_cast<size_t>(idx)];
+                sumSq += static_cast<double>(v) * static_cast<double>(v);
+                if (idx > winStart)
+                {
+                    const float prev = history[static_cast<size_t>(idx - 1)];
+                    if ((prev < 0.0f && v >= 0.0f) || (prev >= 0.0f && v < 0.0f))
+                        ++crossings;
+                }
+            }
+            const double refRmsDb = 20.0 * std::log10(std::max(std::sqrt(sumSq / winLen), 1.0e-6));
+            CHECK(std::abs(static_cast<double>(res.rmsDb) - refRmsDb) < 0.01);
+
+            const double refZcr = static_cast<double>(crossings) / static_cast<double>(winLen - 1)
+                                * (sr / 48000.0);
+            CHECK(std::abs(static_cast<double>(res.zcr) - refZcr) < 1.0e-5);
+            CHECK(std::isfinite(res.hfRatio) && res.hfRatio >= 0.0f);
+            ++checked;
+        }
+
+        phase += phaseInc;
+        if (phase >= kTwoPi) phase -= kTwoPi;
+    }
+
+    CHECK(checked > 10);
+    std::cout << "  [OK] sr=" << sr << " Hz, f0=" << freqHz
+              << " Hz -> float partial sums match double reference (" << checked << " frames)\n";
+}
+
 void checkOctaveHysteresis()
 {
     const double sr = 48000.0;
@@ -180,6 +259,11 @@ int main()
         checkPitchAccuracy(sr, 440.0,    1.5);
         checkPitchAccuracy(sr, 1318.51,  1.5);
     }
+
+    checkMetricsMatchDoubleReference(48000.0, 220.0);
+    checkMetricsMatchDoubleReference(44100.0, 440.0);
+    checkMetricsMatchDoubleReference(192000.0, 220.0);
+    checkMetricsMatchDoubleReference(192000.0, 82.4069);
 
     checkOctaveHysteresis();
     checkVoicingGateAndSibilance();

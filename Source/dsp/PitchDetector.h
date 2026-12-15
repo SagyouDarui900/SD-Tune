@@ -284,19 +284,72 @@ private:
         const int64_t winEnd   = nRef + static_cast<int64_t>(halfWin);
         const int winLen = static_cast<int>(winEnd - winStart);
 
-        double sumSqTotal = 0.0;
-        double sumSqHf    = 0.0;
+        // Energy sums use float with four independent partial sums (same
+        // pattern as the YIN difference function below), so the reduction
+        // has no serial double dependency chain and can be vectorized.
+        // The sums differ from the previous double accumulation only by
+        // float rounding (relative error ~1e-6..1e-4 over the longest
+        // 3072-sample window at 192 kHz); rmsDb / hfRatio move by far
+        // less than the voicing-gate margins, and the pitch tests bound
+        // the resulting f0 change to 1.5 cents. The zero-crossing count
+        // is sequential by definition and stays exact.
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f, h3 = 0.0f;
         int zeroCrossings = 0;
         float prevRaw = rawMonoRing[static_cast<size_t>(winStart & kInputRingMask)];
 
-        for (int64_t idx = winStart; idx < winEnd; ++idx)
+        int64_t idx = winStart;
+        const int64_t winEnd4 = winStart + (static_cast<int64_t>(winLen) & ~int64_t{3});
+        for (; idx < winEnd4; idx += 4)
+        {
+            const size_t s0 = static_cast<size_t>(idx & kInputRingMask);
+            const size_t s1 = static_cast<size_t>((idx + 1) & kInputRingMask);
+            const size_t s2 = static_cast<size_t>((idx + 2) & kInputRingMask);
+            const size_t s3 = static_cast<size_t>((idx + 3) & kInputRingMask);
+
+            const float r0 = rawMonoRing[s0];
+            const float r1 = rawMonoRing[s1];
+            const float r2 = rawMonoRing[s2];
+            const float r3 = rawMonoRing[s3];
+
+            t0 += r0 * r0;
+            t1 += r1 * r1;
+            t2 += r2 * r2;
+            t3 += r3 * r3;
+
+            const float f0 = hfMonoRing[s0];
+            const float f1 = hfMonoRing[s1];
+            const float f2 = hfMonoRing[s2];
+            const float f3 = hfMonoRing[s3];
+
+            h0 += f0 * f0;
+            h1 += f1 * f1;
+            h2 += f2 * f2;
+            h3 += f3 * f3;
+
+            // Zero crossings in sample order; the very first window sample
+            // has no predecessor inside the window.
+            if (idx > winStart)
+            {
+                if ((prevRaw < 0.0f && r0 >= 0.0f) || (prevRaw >= 0.0f && r0 < 0.0f))
+                    ++zeroCrossings;
+            }
+            if ((r0 < 0.0f && r1 >= 0.0f) || (r0 >= 0.0f && r1 < 0.0f))
+                ++zeroCrossings;
+            if ((r1 < 0.0f && r2 >= 0.0f) || (r1 >= 0.0f && r2 < 0.0f))
+                ++zeroCrossings;
+            if ((r2 < 0.0f && r3 >= 0.0f) || (r2 >= 0.0f && r3 < 0.0f))
+                ++zeroCrossings;
+            prevRaw = r3;
+        }
+        for (; idx < winEnd; ++idx)
         {
             const size_t slot = static_cast<size_t>(idx & kInputRingMask);
             const float raw = rawMonoRing[slot];
             const float hf  = hfMonoRing[slot];
 
-            sumSqTotal += static_cast<double>(raw) * static_cast<double>(raw);
-            sumSqHf    += static_cast<double>(hf)  * static_cast<double>(hf);
+            t0 += raw * raw;
+            h0 += hf * hf;
 
             if (idx > winStart)
             {
@@ -306,10 +359,13 @@ private:
             }
         }
 
-        const float rms = static_cast<float>(std::sqrt(sumSqTotal / static_cast<double>(std::max(1, winLen))));
+        const float sumSqTotal = (t0 + t1) + (t2 + t3);
+        const float sumSqHf    = (h0 + h1) + (h2 + h3);
+
+        const float rms = std::sqrt(sumSqTotal / static_cast<float>(std::max(1, winLen)));
         const float rmsDb = 20.0f * std::log10(std::max(rms, 1.0e-6f));
-        const float hfRatio = (sumSqTotal > 1.0e-12)
-            ? static_cast<float>(sumSqHf / sumSqTotal)
+        const float hfRatio = (sumSqTotal > 1.0e-12f)
+            ? (sumSqHf / sumSqTotal)
             : 0.0f;
 
         const float rawZcr = static_cast<float>(zeroCrossings) / static_cast<float>(std::max(1, winLen - 1));
