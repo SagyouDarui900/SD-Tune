@@ -43,11 +43,13 @@ target_sources(SDTune PRIVATE
     Source/dsp/PsolaVoice.h
     Source/dsp/SafetyLimiter.h
     Source/ui/RetroLookAndFeel.h
+    Source/ui/SDCommonUI.h
     Source/ui/PitchVisualizer.h
 )
 
 target_include_directories(SDTune PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Source
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/ui
 )
 
 target_compile_definitions(SDTune
@@ -103,6 +105,7 @@ target_sources(IntegrationTest PRIVATE
 
 target_include_directories(IntegrationTest PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Source
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/ui
 )
 
 target_compile_definitions(IntegrationTest PRIVATE

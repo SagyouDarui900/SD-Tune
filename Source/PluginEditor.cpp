@@ -5,32 +5,18 @@ namespace
 {
 // Layout spec (base window 960x600, aspect 16:10):
 //   sidebar 164 | piano roll 796x372 (62%) = header 26 + canvas 346
-//   control deck 784x228 (38%) = header band 22 + 2 rows x 96 + bottom margin 14
+//   control deck 784x228 (38%) = header band 18 (sd::ui::kHeaderBandH)
+//     + 2 rows x 98 + bottom margin 14
 constexpr int kBaseWidth    = 960;
 constexpr int kBaseHeight   = 600;
 constexpr int kSidebarW     = 164;
 constexpr int kHeaderH      = 26;
 constexpr int kCanvasH      = 346;
 constexpr int kVisH         = kHeaderH + kCanvasH; // 372
-constexpr int kBandH        = 22;
-constexpr int kRowH         = 96;
+constexpr int kRowH         = 98;
 constexpr int kBottomMargin = 14;
 constexpr int kColW1        = 208;
 constexpr int kColW234      = 192;
-
-// Chamfered rectangle: top-right corner cut at 45 degrees (Y2K header shape,
-// same as SD-EQ drawChamferedRect).
-void drawChamferedRect(juce::Graphics& g, float x, float y, float w, float h, float ch)
-{
-    juce::Path p;
-    p.startNewSubPath(x, y);
-    p.lineTo(x + w - ch, y);
-    p.lineTo(x + w, y + ch);
-    p.lineTo(x + w, y + h);
-    p.lineTo(x, y + h);
-    p.closeSubPath();
-    g.fillPath(p);
-}
 
 double parseStandardUnitValue(const juce::String& text)
 {
@@ -298,7 +284,12 @@ void SDTuneAudioProcessorEditor::setupKnob(LabeledKnob& knob, const juce::String
                                            std::function<double(const juce::String&)> textParser)
 {
     knob.slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-    knob.slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 60, 16);
+    // Shared 270-degree sweep (sd::ui::drawKnob draws the same range).
+    // RetroSlider maps drags to the normalised value directly (240 px per
+    // full sweep), so the value-per-pixel drag feel is unchanged; only the
+    // drawn angle per value changes from the former 288-degree default.
+    knob.slider.setRotaryParameters(sd::ui::kKnobStartAngle, sd::ui::kKnobEndAngle, true);
+    knob.slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 74, 16);
     knob.slider.setMouseDragSensitivity(240);
     knob.slider.setComponentID(paramId);
     knob.slider.getProperties().set("bipolar", bipolar);
@@ -788,11 +779,12 @@ void SDTuneAudioProcessorEditor::rebuildDeckDecorPath()
     const float scale = juce::jmin(scaleX, scaleY);
     const float sidebarW = static_cast<float>(kSidebarW) * scaleX;
     const float visH = static_cast<float>(kVisH) * scaleY;
-    const float bandBottom = visH + static_cast<float>(kBandH) * scaleY;
+    const float bandBottom = visH + sd::ui::kHeaderBandH * scale;
     // Zone C: horizontal bus line just below the column header bands
-    // (ctrlY + 4), above the knob labels (which start at ctrlY + 7).
-    // Pixel-snapped to a pixel centre for its 1.0 px stroke.
-    const float busY = sdtune::decor::snapOdd(bandBottom + 4.0f * scaleY);
+    // (ctrlY + 4), above the knob labels (which start at ctrlY + 8 at base
+    // size). Pixel-snapped for its kLineSub stroke width.
+    const float busY = sd::ui::snapForWidth(bandBottom + 4.0f * scaleY,
+                                            sd::ui::strokeWidth(sd::ui::kLineSub, scale));
 
     const float colXf[4] = {
         sidebarW,
@@ -815,7 +807,8 @@ void SDTuneAudioProcessorEditor::rebuildDeckDecorPath()
     {
         // Short vertical stub from the header-band bottom edge to the bus,
         // with a via at each column centre on the bus line.
-        const float cx = sdtune::decor::snapOdd(colXf[i] + colWf[i] * 0.5f);
+        const float cx = sd::ui::snapForWidth(colXf[i] + colWf[i] * 0.5f,
+                                              sd::ui::strokeWidth(sd::ui::kLineSub, scale));
         deckBusStrokePath.startNewSubPath(cx, bandBottom);
         deckBusStrokePath.lineTo(cx, busY);
         deckBusViaPath.addEllipse(cx - viaR, busY - viaR, viaR * 2.0f, viaR * 2.0f);
@@ -831,7 +824,7 @@ void SDTuneAudioProcessorEditor::rebuildDeckDecorPath()
     }
 }
 
-void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
+void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath(float renderScale)
 {
     sidebarDecorDarkFillPath.clear();
     sidebarDecorLightFillPath.clear();
@@ -846,12 +839,22 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
     // aspect is fixed, so scaleX == scaleY in practice, but decor must not
     // depend on that). Coordinates below are base-size (960x600) values
     // multiplied by sc; right-anchored elements hang from sbW.
+    //
+    // The paths are drawn into the sidebar image under an
+    // AffineTransform::scale(renderScale), so axis-aligned coordinates are
+    // snapped in physical pixel space with snapForWidthScaled(), the snap
+    // parity chosen from each line's scaled width (main lines kLineMain,
+    // auxiliary lines kLineSub). 45-degree segments keep dx == dy by
+    // deriving their endpoints from the snapped horizontal/vertical runs.
     const float scaleX = static_cast<float>(getWidth()) / static_cast<float>(kBaseWidth);
     const float scaleY = static_cast<float>(getHeight()) / static_cast<float>(kBaseHeight);
     const float sc = juce::jmin(scaleX, scaleY);
     const float sbW = static_cast<float>(kSidebarW) * scaleX;
 
-    namespace decor = sdtune::decor;
+    const float mainW = sd::ui::strokeWidth(sd::ui::kLineMain, sc);
+    const float subW  = sd::ui::strokeWidth(sd::ui::kLineSub, sc);
+    auto snapMain = [renderScale, mainW](float v) { return sd::ui::snapForWidthScaled(v, mainW, renderScale); };
+    auto snapSub  = [renderScale, subW](float v) { return sd::ui::snapForWidthScaled(v, subW, renderScale); };
 
     auto addVia = [](juce::Path& path, float cx, float cy, float r) {
         path.addEllipse(cx - r, cy - r, r * 2.0f, r * 2.0f);
@@ -866,31 +869,38 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
         const float cx = sbW - 22.0f * sc;
         const float cy = 24.0f * sc;
         const float rTop = 10.0f * sc;
-        decor::addRosetteCell(&sidebarDecorDarkFillPath, nullptr, nullptr,
+        sdtune::decor::addRosetteCell(&sidebarDecorDarkFillPath, nullptr, nullptr,
                               nullptr, &sidebarDecorWhite15Path,
                               { cx, cy }, rTop, 0);
-        decor::addHexagon(sidebarDecorSubFillPath, cx, cy, rTop * 0.58f);
+        sd::ui::addHexagon(sidebarDecorSubFillPath, cx, cy, rTop * 0.58f);
 
-        // Main frame line (2.0 px, pixel-snapped) + auxiliary parallel line
-        // (1.0 px, subDecor) offset 3.5 px inward. The offset polyline keeps
-        // the perpendicular spacing exact through the 45-degree bend.
-        const float frameTopY = decor::snapEven(6.0f * sc);
-        const float frameRightX = decor::snapEven(sbW - 6.0f * sc);
+        // Main frame line (kLineMain, pixel-snapped) + auxiliary parallel
+        // line (kLineSub, subDecor) offset 3.5 px inward. The offset
+        // polyline keeps the perpendicular spacing exact through the
+        // 45-degree bend. The bend endpoints are derived from the snapped
+        // top/right runs so the diagonal keeps dx == dy (14 * sc).
+        const float frameTopY = snapMain(6.0f * sc);
+        const float frameRightX = snapMain(sbW - 6.0f * sc);
+        const float diag = 14.0f * sc;
         const juce::Point<float> framePts[4] = {
             { 100.0f * sc, frameTopY },
-            { sbW - 20.0f * sc, frameTopY },
-            { frameRightX, 20.0f * sc },
+            { frameRightX - diag, frameTopY },
+            { frameRightX, frameTopY + diag },
             { frameRightX, 118.0f * sc }
         };
         sidebarDecorWhite2Path.startNewSubPath(framePts[0]);
         for (int i = 1; i < 4; ++i)
             sidebarDecorWhite2Path.lineTo(framePts[i]);
-        decor::addOffsetPolyline(sidebarDecorSub1Path, framePts, 4, -3.5f * sc);
+        sd::ui::addOffsetPolyline(sidebarDecorSub1Path, framePts, 4, -3.5f * sc);
 
         // Double gusset in the chamfer pocket (right-angle corner at the
-        // frame's top-right, legs 9 / 6 px).
-        decor::addCornerGusset(sidebarDecorWhite1Path, frameRightX, frameTopY,
-                               -1.0f, 1.0f, 9.0f * sc, 6.0f * sc);
+        // frame's top-right, legs 9 / 6 px). The shared gusset takes the
+        // inner triangle's perpendicular offset; converted from the
+        // former innerLeg form as (leg - innerLeg) / (1 + sqrt(2)).
+        const float gussetLeg = 9.0f * sc;
+        const float gussetInnerOffset = (gussetLeg - 6.0f * sc) / (1.0f + std::sqrt(2.0f));
+        sd::ui::addCornerGusset(sidebarDecorWhite1Path, frameRightX, frameTopY,
+                                -1.0f, 1.0f, gussetLeg, true, gussetInnerOffset);
         addVia(sidebarDecorLightFillPath, frameRightX, 118.0f * sc, 2.2f * sc);
     }
 
@@ -901,59 +911,75 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
     // the title, monitors, CALIB control or the PDC tag.
     {
         // Y-trace: one trunk splits at 45 degrees into two parallel buses
-        // (Tone 1 / Tone 2). Each run is a double line: main 2.0 px white
-        // on the outside, auxiliary 1.0 px subDecor 3.5 px inside it. The
-        // trunk centreline x = 66 puts the main line on x = 64 (pixel
-        // boundary, snapped for its 2.0 px width) and the auxiliary on
-        // x = 67.5 (pixel centre, snapped for its 1.0 px width).
-        const float cx = 66.0f * sc;
-        const juce::Point<float> trunkPts[2] = { { cx, 264.0f * sc }, { cx, 282.0f * sc } };
+        // (Tone 1 / Tone 2). Each run is a double line: main kLineMain
+        // white on the outside, auxiliary kLineSub subDecor 3.5 px inside
+        // it. The centreline is derived from the snapped main-line
+        // verticals (trunk main x = centre - 2, branch mains at centre
+        // -/+ 2 via the offset helper), so the main line lands on
+        // physical pixels while the offset helper keeps the exact 3.5 px
+        // perpendicular spacing to the auxiliary line. The 45-degree
+        // endpoints are derived from the snapped verticals, keeping
+        // dx == dy.
+        const float splitY = 282.0f * sc;
+        const float cx = snapMain(64.0f * sc) + 2.0f * sc;
+        const float branchLX = snapMain(46.0f * sc) + 2.0f * sc;
+        const float branchRX = snapMain(82.0f * sc) + 2.0f * sc;
+        const juce::Point<float> trunkPts[2] = { { cx, 264.0f * sc }, { cx, splitY } };
         const juce::Point<float> branchLPts[3] = {
-            { cx, 282.0f * sc }, { 48.0f * sc, 300.0f * sc }, { 48.0f * sc, 312.0f * sc }
+            { cx, splitY }, { branchLX, splitY + (cx - branchLX) }, { branchLX, 312.0f * sc }
         };
         const juce::Point<float> branchRPts[3] = {
-            { cx, 282.0f * sc }, { 84.0f * sc, 300.0f * sc }, { 84.0f * sc, 312.0f * sc }
+            { cx, splitY }, { branchRX, splitY + (branchRX - cx) }, { branchRX, 312.0f * sc }
         };
         for (const auto* pts : { trunkPts, branchLPts, branchRPts })
         {
             const int n = (pts == trunkPts) ? 2 : 3;
-            decor::addOffsetPolyline(sidebarDecorWhite2Path, pts, n, 2.0f * sc);
-            decor::addOffsetPolyline(sidebarDecorSub1Path, pts, n, -1.5f * sc);
+            sd::ui::addOffsetPolyline(sidebarDecorWhite2Path, pts, n, 2.0f * sc);
+            sd::ui::addOffsetPolyline(sidebarDecorSub1Path, pts, n, -1.5f * sc);
         }
-        addVia(sidebarDecorLightFillPath, cx, 282.0f * sc, 2.2f * sc);
-        addVia(sidebarDecorLightFillPath, 48.0f * sc, 300.0f * sc, 2.2f * sc);
-        addVia(sidebarDecorLightFillPath, 84.0f * sc, 300.0f * sc, 2.2f * sc);
-        addVia(sidebarDecorSubFillPath, 48.0f * sc, 312.0f * sc, 1.8f * sc);
-        addVia(sidebarDecorSubFillPath, 84.0f * sc, 312.0f * sc, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, cx, splitY, 2.2f * sc);
+        addVia(sidebarDecorLightFillPath, branchLX, splitY + (cx - branchLX), 2.2f * sc);
+        addVia(sidebarDecorLightFillPath, branchRX, splitY + (branchRX - cx), 2.2f * sc);
+        addVia(sidebarDecorSubFillPath, branchLX, 312.0f * sc, 1.8f * sc);
+        addVia(sidebarDecorSubFillPath, branchRX, 312.0f * sc, 1.8f * sc);
 
         // Triangular gusset in the V pocket below the split point (double
-        // triangle, 1.0 px white).
-        sidebarDecorWhite1Path.startNewSubPath(cx, 287.0f * sc);
-        sidebarDecorWhite1Path.lineTo(59.0f * sc, 295.0f * sc);
-        sidebarDecorWhite1Path.lineTo(73.0f * sc, 295.0f * sc);
+        // triangle, kLineSub white). The apex x and the horizontal base
+        // y coordinates are snapped; the remaining points shift by the
+        // same deltas so the triangle shape is preserved.
+        const float pocketApexX = snapSub(cx);
+        const float pocketDx = pocketApexX - cx;
+        const float pocketBaseY = snapSub(295.0f * sc);
+        const float pocketDy = pocketBaseY - 295.0f * sc;
+        sidebarDecorWhite1Path.startNewSubPath(pocketApexX, 287.0f * sc + pocketDy);
+        sidebarDecorWhite1Path.lineTo(59.0f * sc + pocketDx, pocketBaseY);
+        sidebarDecorWhite1Path.lineTo(73.0f * sc + pocketDx, pocketBaseY);
         sidebarDecorWhite1Path.closeSubPath();
-        sidebarDecorWhite1Path.startNewSubPath(cx, 289.5f * sc);
-        sidebarDecorWhite1Path.lineTo(62.0f * sc, 294.0f * sc);
-        sidebarDecorWhite1Path.lineTo(70.0f * sc, 294.0f * sc);
+        const float pocketBaseY2 = snapSub(294.0f * sc);
+        const float pocketDy2 = pocketBaseY2 - 294.0f * sc;
+        sidebarDecorWhite1Path.startNewSubPath(pocketApexX, 289.5f * sc + pocketDy2);
+        sidebarDecorWhite1Path.lineTo(62.0f * sc + pocketDx, pocketBaseY2);
+        sidebarDecorWhite1Path.lineTo(70.0f * sc + pocketDx, pocketBaseY2);
         sidebarDecorWhite1Path.closeSubPath();
 
         // Short parallel traces flanking the Y at trunk height, with end
-        // vias (main 2.0 px snapped to a pixel boundary, aux 1.0 px 3.5 px
-        // below it on a pixel centre).
-        const float flankY = decor::snapEven(272.0f * sc);
+        // vias (main kLineMain and auxiliary kLineSub 3.5 px below it,
+        // each snapped for its own width).
+        const float flankY = snapMain(272.0f * sc);
+        const float flankAuxY = snapSub(flankY + 3.5f * sc);
         const float flankSegs[2][2] = { { 12.0f, 38.0f }, { 94.0f, 140.0f } };
         for (const auto& seg : flankSegs)
         {
             sidebarDecorWhite2Path.startNewSubPath(seg[0] * sc, flankY);
             sidebarDecorWhite2Path.lineTo(seg[1] * sc, flankY);
-            sidebarDecorSub1Path.startNewSubPath(seg[0] * sc, flankY + 3.5f * sc);
-            sidebarDecorSub1Path.lineTo(seg[1] * sc, flankY + 3.5f * sc);
+            sidebarDecorSub1Path.startNewSubPath(seg[0] * sc, flankAuxY);
+            sidebarDecorSub1Path.lineTo(seg[1] * sc, flankAuxY);
             addVia(sidebarDecorLightFillPath, seg[1] * sc, flankY, 2.2f * sc);
         }
 
-        // Staircase trace (pitch quantization motif): main 1.0 px white line
-        // with pixel-snapped horizontal / vertical runs, auxiliary 1.0 px
-        // subDecor line offset 3.5 px, small via at every corner.
+        // Staircase trace (pitch quantization motif): main kLineSub white
+        // line with pixel-snapped horizontal / vertical runs, auxiliary
+        // kLineSub subDecor line offset 3.5 px, small via at every corner.
         const float stX[5] = { 12.0f, 44.0f, 84.0f, 124.0f, 152.0f };
         const float stY0 = 330.0f;
         const float stDy = 14.0f;
@@ -965,12 +991,12 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
         };
         juce::Point<float> stairPts[8];
         for (int i = 0; i < 8; ++i)
-            stairPts[i] = { decor::snapOdd(stairRaw[i][0] * sc),
-                            decor::snapOdd(stairRaw[i][1] * sc) };
+            stairPts[i] = { snapSub(stairRaw[i][0] * sc),
+                            snapSub(stairRaw[i][1] * sc) };
         sidebarDecorWhite1Path.startNewSubPath(stairPts[0]);
         for (int i = 1; i < 8; ++i)
             sidebarDecorWhite1Path.lineTo(stairPts[i]);
-        decor::addOffsetPolyline(sidebarDecorSub1Path, stairPts, 8, -3.5f * sc);
+        sd::ui::addOffsetPolyline(sidebarDecorSub1Path, stairPts, 8, -3.5f * sc);
         for (int i = 1; i < 7; ++i)
             addVia(sidebarDecorLightFillPath, stairPts[i].x, stairPts[i].y, 1.8f * sc);
 
@@ -978,25 +1004,28 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
         // gap = 2.2 px, 2 columns x 3 rows on the exact hex lattice. The
         // centre 2 cells are headerBandBg fill, the surrounding 4 are
         // textInverted fill with a dark outline. The rosette is enclosed
-        // by a double parallel chamfered frame (main 2.0 px white, aux
-        // 1.0 px subDecor 3.5 px inside, chamfer corrected with
+        // by a double parallel chamfered frame (main kLineMain white, aux
+        // kLineSub subDecor 3.5 px inside, chamfer corrected with
         // tan(22.5 deg)) with gussets at the top-left (outside) and
         // bottom-right (inside) corners and a fade via column inside the
-        // right side of the frame.
-        const float frameX = decor::snapEven(28.0f * sc);
-        const float frameY = decor::snapEven(388.0f * sc);
-        const float frameW = 84.0f * sc;
-        const float frameH = 92.0f * sc;
+        // right side of the frame. All four frame edges are snapped for
+        // the main line width.
+        const float frameX = snapMain(28.0f * sc);
+        const float frameY = snapMain(388.0f * sc);
+        const float frameW = snapMain(28.0f * sc + 84.0f * sc) - frameX;
+        const float frameH = snapMain(388.0f * sc + 92.0f * sc) - frameY;
         const float frameChamfer = 14.0f * sc;
-        decor::addChamferedRectOutline(sidebarDecorWhite2Path, frameX, frameY,
-                                       frameW, frameH, frameChamfer);
-        decor::addChamferedRectInnerOutline(sidebarDecorSub1Path, frameX, frameY,
-                                            frameW, frameH, frameChamfer, 3.5f * sc);
-        decor::addCornerGusset(sidebarDecorWhite1Path, frameX, frameY,
-                               -1.0f, -1.0f, 12.0f * sc, 8.0f * sc);
-        decor::addCornerGusset(sidebarDecorWhite1Path,
-                               frameX + frameW - 3.5f * sc, frameY + frameH - 3.5f * sc,
-                               -1.0f, -1.0f, 10.0f * sc, 6.5f * sc);
+        sd::ui::addChamferedRectOutline(sidebarDecorWhite2Path, frameX, frameY,
+                                        frameW, frameH, frameChamfer);
+        sd::ui::addChamferedRectInnerOutline(sidebarDecorSub1Path, frameX, frameY,
+                                             frameW, frameH, frameChamfer, 3.5f * sc);
+        const float sqrt2p1 = 1.0f + std::sqrt(2.0f);
+        sd::ui::addCornerGusset(sidebarDecorWhite1Path, frameX, frameY,
+                                -1.0f, -1.0f, 12.0f * sc, true, 4.0f * sc / sqrt2p1);
+        sd::ui::addCornerGusset(sidebarDecorWhite1Path,
+                                snapSub(frameX + frameW - 3.5f * sc),
+                                snapSub(frameY + frameH - 3.5f * sc),
+                                -1.0f, -1.0f, 10.0f * sc, true, 3.5f * sc / sqrt2p1);
 
         const float hexR = 11.0f * sc;
         const float hexGap = 2.2f * sc;
@@ -1005,9 +1034,9 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
         {
             for (int row = 0; row < 3; ++row)
             {
-                const auto centre = decor::hexCellCenter(hexOrigin, col, row, hexR, hexGap);
+                const auto centre = sd::ui::hexCellCenter(hexOrigin, col, row, hexR, hexGap);
                 const int style = (row == 1) ? 0 : 1; // centre 2 cells dark
-                decor::addRosetteCell(&sidebarDecorDarkFillPath, &sidebarDecorLightFillPath,
+                sdtune::decor::addRosetteCell(&sidebarDecorDarkFillPath, &sidebarDecorLightFillPath,
                                       nullptr, &sidebarDecorDark15Path,
                                       &sidebarDecorWhite15Path, centre, hexR, style);
             }
@@ -1015,32 +1044,38 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath()
         sidebarFadeViaTopA = { 98.0f * sc, 410.0f * sc };
 
         // Parallel bus traces below the frame: two 45-degree jog runs
-        // (main 2.0 px white snapped to pixel boundaries, aux 1.0 px
+        // (main kLineMain white snapped for its width, aux kLineSub
         // subDecor offset 3.5 px) with end vias, a bottom-left corner
-        // gusset and a fade via column at the lower right.
+        // gusset and a fade via column at the lower right. The second
+        // horizontal run of each jog shifts by the first run's snap
+        // delta so the 45-degree segment keeps dx == dy (14 * sc).
+        const float bus1Y1 = snapMain(500.0f * sc);
+        const float bus1Y2 = bus1Y1 + 14.0f * sc;
         const juce::Point<float> bus1Pts[4] = {
-            { 12.0f * sc, decor::snapEven(500.0f * sc) },
-            { 110.0f * sc, decor::snapEven(500.0f * sc) },
-            { 124.0f * sc, decor::snapEven(514.0f * sc) },
-            { 152.0f * sc, decor::snapEven(514.0f * sc) }
+            { 12.0f * sc, bus1Y1 },
+            { 110.0f * sc, bus1Y1 },
+            { 124.0f * sc, bus1Y2 },
+            { 152.0f * sc, bus1Y2 }
         };
+        const float bus2Y1 = snapMain(550.0f * sc);
+        const float bus2Y2 = bus2Y1 - 14.0f * sc;
         const juce::Point<float> bus2Pts[4] = {
-            { 12.0f * sc, decor::snapEven(550.0f * sc) },
-            { 40.0f * sc, decor::snapEven(550.0f * sc) },
-            { 54.0f * sc, decor::snapEven(536.0f * sc) },
-            { 152.0f * sc, decor::snapEven(536.0f * sc) }
+            { 12.0f * sc, bus2Y1 },
+            { 40.0f * sc, bus2Y1 },
+            { 54.0f * sc, bus2Y2 },
+            { 152.0f * sc, bus2Y2 }
         };
         for (const auto* pts : { bus1Pts, bus2Pts })
         {
             sidebarDecorWhite2Path.startNewSubPath(pts[0]);
             for (int i = 1; i < 4; ++i)
                 sidebarDecorWhite2Path.lineTo(pts[i]);
-            decor::addOffsetPolyline(sidebarDecorSub1Path, pts, 4, -3.5f * sc);
+            sd::ui::addOffsetPolyline(sidebarDecorSub1Path, pts, 4, -3.5f * sc);
             addVia(sidebarDecorLightFillPath, pts[3].x, pts[3].y, 2.2f * sc);
             addVia(sidebarDecorSubFillPath, pts[0].x, pts[0].y, 1.8f * sc);
         }
-        decor::addCornerGusset(sidebarDecorWhite1Path, 10.0f * sc, 590.0f * sc,
-                               1.0f, -1.0f, 14.0f * sc, 9.0f * sc);
+        sd::ui::addCornerGusset(sidebarDecorWhite1Path, snapSub(10.0f * sc), snapSub(590.0f * sc),
+                                1.0f, -1.0f, 14.0f * sc, true, 5.0f * sc / sqrt2p1);
         sidebarFadeViaTopB = { sbW - 18.0f * sc, 552.0f * sc };
     }
 }
@@ -1059,9 +1094,10 @@ void SDTuneAudioProcessorEditor::ensureSidebarStaticImage()
         return;
     }
 
-    // The decor paths depend on the size; rebuild them first so the image
-    // always matches the current bounds.
-    rebuildSidebarDecorPath();
+    // The decor paths depend on the size and on the render scale (their
+    // coordinates are snapped in physical pixels); rebuild them first so
+    // the image always matches the current bounds and display scale.
+    rebuildSidebarDecorPath(renderScale);
 
     sidebarCacheW = getWidth();
     sidebarCacheH = getHeight();
@@ -1095,18 +1131,18 @@ void SDTuneAudioProcessorEditor::rebuildSidebarStaticImage(float sidebarW, float
     g.fillRect(sidebarRect);
 
     // Dense honeycomb rosette & multi-parallel 45-degree circuit decor
-    // inside the sidebar. Stroke widths are quantized (main frame 2.0 px,
-    // auxiliary parallels 1.0 px, rosette outlines 1.5 px, all times the
-    // uniform scale) and stroked mitered / butt so 45-degree corners stay
-    // sharp. Decor is drawn right after the background fill, before any
-    // text, so it never covers labels.
+    // inside the sidebar. Stroke widths follow the shared hierarchy
+    // (main frame kLineMain, auxiliary parallels kLineSub, rosette
+    // outlines kLineMid, all times the uniform scale) and are stroked
+    // mitered / butt so 45-degree corners stay sharp. Decor is drawn
+    // right after the background fill, before any text, so it never
+    // covers labels.
     {
         juce::Graphics::ScopedSaveState state(g);
         g.reduceClipRegion(sidebarRect.toNearestInt());
 
         const auto stroke = [&g](const juce::Path& path, float width) {
-            g.strokePath(path, juce::PathStrokeType(width, juce::PathStrokeType::mitered,
-                                                    juce::PathStrokeType::butt));
+            g.strokePath(path, sd::ui::decorStroke(width));
         };
 
         g.setColour(pal.subDecor);
@@ -1117,24 +1153,27 @@ void SDTuneAudioProcessorEditor::rebuildSidebarStaticImage(float sidebarW, float
         g.fillPath(sidebarDecorLightFillPath);
 
         g.setColour(pal.subDecor);
-        stroke(sidebarDecorSub1Path, 1.0f * scale);
+        stroke(sidebarDecorSub1Path, sd::ui::strokeWidth(sd::ui::kLineSub, scale));
         g.setColour(pal.textInverted);
-        stroke(sidebarDecorWhite1Path, 1.0f * scale);
+        stroke(sidebarDecorWhite1Path, sd::ui::strokeWidth(sd::ui::kLineSub, scale));
         g.setColour(pal.headerBandBg);
-        stroke(sidebarDecorDark15Path, 1.5f * scale);
+        stroke(sidebarDecorDark15Path, sd::ui::strokeWidth(sd::ui::kLineMid, scale));
         g.setColour(pal.textInverted);
-        stroke(sidebarDecorWhite15Path, 1.5f * scale);
-        stroke(sidebarDecorWhite2Path, 2.0f * scale);
+        stroke(sidebarDecorWhite15Path, sd::ui::strokeWidth(sd::ui::kLineMid, scale));
+        stroke(sidebarDecorWhite2Path, sd::ui::strokeWidth(sd::ui::kLineMain, scale));
 
         // Stepped fade via arrays (inside the rosette frame and at the
         // lower right of the sidebar)
-        sdtune::decor::drawFadeViaArray(g, sidebarFadeViaTopA, 11.0f, pal.textInverted, scale);
-        sdtune::decor::drawFadeViaArray(g, sidebarFadeViaTopB, 11.0f, pal.textInverted, scale);
+        sd::ui::drawFadeVias(g, sidebarFadeViaTopA.x, sidebarFadeViaTopA.y, 11.0f, scale, pal.textInverted);
+        sd::ui::drawFadeVias(g, sidebarFadeViaTopB.x, sidebarFadeViaTopB.y, 11.0f, scale, pal.textInverted);
     }
 
-    // Sidebar boundary (SD-EQ): textMain 2 px line + mainAccent via at each end
+    // Sidebar boundary (SD-EQ): textMain kLineMain line + mainAccent via
+    // at each end. The line's left edge is snapped in physical pixels.
+    const float boundaryW = sd::ui::strokeWidth(sd::ui::kLineMain, scaleX);
+    const float boundaryX = sd::ui::snapForWidthScaled(sidebarW - boundaryW, boundaryW, renderScale);
     g.setColour(pal.textMain);
-    g.fillRect(sidebarW - 2.0f * scaleX, 0.0f, 2.0f * scaleX, heightF);
+    g.fillRect(boundaryX, 0.0f, sidebarW - boundaryX, heightF);
     g.setColour(pal.mainAccent);
     g.fillEllipse(sidebarW - 2.8f * scaleX, 2.2f * scaleY, 3.6f * scale, 3.6f * scale);
     g.fillEllipse(sidebarW - 2.8f * scaleX, heightF - 2.2f * scaleY - 3.6f * scale,
@@ -1246,7 +1285,8 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
     // 3. Inline header bar (26 px): title, scale-name readout, range switch, presets
     const auto header = getHeaderLayout();
     g.setColour(pal.textMain);
-    g.fillRect(sidebarW, headerH - 1.5f, static_cast<float>(getWidth()) - sidebarW, 1.5f);
+    g.fillRect(sidebarW, headerH - sd::ui::kLineMid * scaleY,
+               static_cast<float>(getWidth()) - sidebarW, sd::ui::kLineMid * scaleY);
 
     // PITCH SCOPE capsule badge (same shape as the other plug-ins' upper
     // visualizer headings: headerBandBg fill + textInverted text)
@@ -1280,8 +1320,10 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
     }
 
     // 4. Visualizer/Control Horizontal Divider & 4-Column Dividers
+    // (kLineMid thick, centred on the boundary)
     g.setColour(pal.textMain);
-    g.fillRect(sidebarW, visH - 1.0f, static_cast<float>(getWidth()) - sidebarW, 1.5f);
+    g.fillRect(sidebarW, visH - sd::ui::kLineMid * scaleY * 0.5f,
+               static_cast<float>(getWidth()) - sidebarW, sd::ui::kLineMid * scaleY);
 
     const float ctrlX = sidebarW;
     const float colXf[4] = {
@@ -1298,11 +1340,13 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
     };
 
     for (int i = 1; i < 4; ++i)
-        g.fillRect(colXf[i] - 0.75f, visH, 1.5f, static_cast<float>(getHeight()) - visH);
+        g.fillRect(colXf[i] - sd::ui::kLineMid * scaleX * 0.5f, visH,
+                   sd::ui::kLineMid * scaleX, static_cast<float>(getHeight()) - visH);
 
-    // 5. 4 Solid Header Bands (22 px), 45-degree chamfered top-right corner
+    // 5. 4 Solid Header Bands (kHeaderBandH, uniform scale), 45-degree
+    // chamfered top-right corner
     const float scale = juce::jmin(scaleX, scaleY);
-    const float bandH = static_cast<float>(kBandH) * scaleY;
+    const float bandH = sd::ui::kHeaderBandH * scale;
     const float bandY = visH;
     const char* colTitles[4] = {
         "1. SCALE & TUNE TO",
@@ -1319,8 +1363,7 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
         // Header bands stay headerBandBg even while the module is muted
         // (TONE 1 / TONE 2), so the section titles keep their contrast.
         g.setColour(pal.headerBandBg);
-        drawChamferedRect(g, bandRect.getX(), bandRect.getY(),
-                          bandRect.getWidth(), bandRect.getHeight(), 6.0f * scale);
+        sd::ui::drawChamferedRect(g, bandRect, sd::ui::kChamfer * scale);
 
         g.setColour(pal.textInverted);
         g.setFont(lookAndFeel.displayFont(12.5f));
@@ -1334,9 +1377,7 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
     if (deckBusStrokePath.isEmpty())
         rebuildDeckDecorPath();
     g.setColour(pal.borderLine);
-    g.strokePath(deckBusStrokePath, juce::PathStrokeType(1.0f * scale,
-                                                         juce::PathStrokeType::mitered,
-                                                         juce::PathStrokeType::butt));
+    g.strokePath(deckBusStrokePath, sd::ui::strokeType(sd::ui::kLineSub, scale));
     g.setColour(pal.mainAccent);
     g.fillPath(deckBusViaPath);
 }
@@ -1348,7 +1389,11 @@ void SDTuneAudioProcessorEditor::resized()
     const float scale  = juce::jmin(scaleX, scaleY);
     lookAndFeel.setUiScale(scale);
 
-    rebuildSidebarDecorPath();
+    // Decor path coordinates are snapped for the sidebar image's render
+    // scale (same formula as ensureSidebarStaticImage()).
+    const float renderScale = juce::jlimit(1.0f, 4.0f,
+        juce::Component::getApproximateScaleFactorForComponent(this));
+    rebuildSidebarDecorPath(renderScale);
     rebuildDeckDecorPath();
 
     const int sidebarW = juce::roundToInt(static_cast<float>(kSidebarW) * scaleX);
@@ -1375,9 +1420,11 @@ void SDTuneAudioProcessorEditor::resized()
     // Piano roll canvas below the header bar
     visualizer.setBounds(sidebarW, headerH, getWidth() - sidebarW, visH - headerH);
 
-    // Control deck: header band 22 + 2 rows x 96 + bottom margin 14
+    // Control deck: header band 18 (kHeaderBandH, uniform scale) + 2 rows
+    // + bottom margin 14. Rows are measured from the band's bottom edge,
+    // so they absorb the band-height change (22 -> 18).
     const int ctrlX = sidebarW;
-    const int ctrlY = visH + juce::roundToInt(static_cast<float>(kBandH) * scaleY);
+    const int ctrlY = visH + juce::roundToInt(sd::ui::kHeaderBandH * scale);
     const int ctrlH = getHeight() - ctrlY - juce::roundToInt(static_cast<float>(kBottomMargin) * scaleY);
     const int rowH  = ctrlH / 2;
 
@@ -1394,7 +1441,9 @@ void SDTuneAudioProcessorEditor::resized()
         juce::roundToInt(static_cast<float>(kColW234) * scaleX)
     };
 
-    // Knob cell: label 16 + rotary 50 (outer ~48) + value box 60x16, centred in 64x96
+    // Knob cell: label 16 + rotary 50 (outer ~48) + value box 74x16,
+    // centred in 64x98. The value box width is capped at the cell width
+    // (64 at base size), so it never overflows its column.
     auto placeKnob = [this, scaleX, scaleY](LabeledKnob& k, juce::Rectangle<int> cell)
     {
         const int lblH = juce::roundToInt(16.0f * scaleY);
@@ -1404,7 +1453,7 @@ void SDTuneAudioProcessorEditor::resized()
         k.label.setFont(lookAndFeel.monoFont(11.5f));
         k.label.setBounds(cell.getX(), cell.getY() + topPad, cell.getWidth(), lblH);
         k.slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false,
-                                 juce::roundToInt(60.0f * scaleX), valH);
+                                 juce::jmin(cell.getWidth(), juce::roundToInt(74.0f * scaleX)), valH);
         k.slider.setBounds(cell.getX(), cell.getY() + topPad + lblH, cell.getWidth(), knobPx + valH);
     };
 

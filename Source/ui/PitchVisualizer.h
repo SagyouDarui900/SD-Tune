@@ -233,12 +233,14 @@ public:
     }
 
     // Zone D corner chamfers, cached on resize (see paint step 3b).
-    // Each scope corner gets a double 45-degree line: main 2.0 px chamfer
-    // (leg 14 px, inset 2 px) and an auxiliary 1.0 px chamfer offset 3.5 px
-    // inward. The inner leg shrinks by off * (1 - tan(22.5 deg)) so the
-    // perpendicular spacing stays exact. Right corners sit on the scope /
-    // detune divider (not the outer frame) so they never cross the DETUNE
-    // badge.
+    // Each scope corner gets a double 45-degree line: main kLineMain
+    // chamfer (leg 14 px, inset 2 px) and an auxiliary kLineSub chamfer
+    // offset 3.5 px inward. The inner leg shrinks by
+    // off * (1 - tan(22.5 deg)) so the perpendicular spacing stays exact.
+    // Right corners sit on the scope / detune divider (not the outer
+    // frame) so they never cross the DETUNE badge. The insets that
+    // position the segments' endpoints are pixel-snapped per line width;
+    // the leg length is unchanged, so every segment keeps dx == dy.
     void rebuildCornerDecor()
     {
         cornerStrokePath.clear();
@@ -255,32 +257,43 @@ public:
         const float leg = 14.0f * s;  // main chamfer leg
         const float off = 3.5f * s;   // parallel spacing
         const float innerM = m + off;
-        const float innerLeg = leg - off * (1.0f - decor::kTan22_5);
+        const float innerLeg = leg - off * (1.0f - sd::ui::kTan22_5);
         const float viaR = 1.5f * s;  // 3.0 px dia via, centred on the main chamfer
         const float rightX = w - 56.0f * s; // scope / detune divider
 
-        auto addCorner = [this, viaR](float cornerX, float cornerY, float sx, float sy,
-                                      float inset, float chamferLeg, juce::Path& path) {
-            path.startNewSubPath(cornerX + sx * inset, cornerY + sy * (inset + chamferLeg));
-            path.lineTo(cornerX + sx * (inset + chamferLeg), cornerY + sy * inset);
-            juce::ignoreUnused(viaR);
+        // Snapped insets per side (right/bottom measured back from the
+        // snapped endpoint coordinate).
+        const float mainW = sd::ui::strokeWidth(sd::ui::kLineMain, s);
+        const float subW = sd::ui::strokeWidth(sd::ui::kLineSub, s);
+        const float mL = sd::ui::snapForWidth(m, mainW);
+        const float mT = sd::ui::snapForWidth(m, mainW);
+        const float mR = rightX - sd::ui::snapForWidth(rightX - m, mainW);
+        const float mB = h - sd::ui::snapForWidth(h - m, mainW);
+        const float iL = sd::ui::snapForWidth(innerM, subW);
+        const float iT = sd::ui::snapForWidth(innerM, subW);
+        const float iR = rightX - sd::ui::snapForWidth(rightX - innerM, subW);
+        const float iB = h - sd::ui::snapForWidth(h - innerM, subW);
+
+        auto addCorner = [](float cornerX, float cornerY, float sx, float sy,
+                            float insetX, float insetY, float chamferLeg, juce::Path& path) {
+            path.startNewSubPath(cornerX + sx * insetX, cornerY + sy * (insetY + chamferLeg));
+            path.lineTo(cornerX + sx * (insetX + chamferLeg), cornerY + sy * insetY);
         };
 
         // Top-left / top-right / bottom-left / bottom-right (main + inner)
-        addCorner(0.0f, 0.0f, 1.0f, 1.0f, m, leg, cornerStrokePath);
-        addCorner(rightX, 0.0f, -1.0f, 1.0f, m, leg, cornerStrokePath);
-        addCorner(0.0f, h, 1.0f, -1.0f, m, leg, cornerStrokePath);
-        addCorner(rightX, h, -1.0f, -1.0f, m, leg, cornerStrokePath);
-        addCorner(0.0f, 0.0f, 1.0f, 1.0f, innerM, innerLeg, cornerInnerStrokePath);
-        addCorner(rightX, 0.0f, -1.0f, 1.0f, innerM, innerLeg, cornerInnerStrokePath);
-        addCorner(0.0f, h, 1.0f, -1.0f, innerM, innerLeg, cornerInnerStrokePath);
-        addCorner(rightX, h, -1.0f, -1.0f, innerM, innerLeg, cornerInnerStrokePath);
+        addCorner(0.0f, 0.0f, 1.0f, 1.0f, mL, mT, leg, cornerStrokePath);
+        addCorner(rightX, 0.0f, -1.0f, 1.0f, mR, mT, leg, cornerStrokePath);
+        addCorner(0.0f, h, 1.0f, -1.0f, mL, mB, leg, cornerStrokePath);
+        addCorner(rightX, h, -1.0f, -1.0f, mR, mB, leg, cornerStrokePath);
+        addCorner(0.0f, 0.0f, 1.0f, 1.0f, iL, iT, innerLeg, cornerInnerStrokePath);
+        addCorner(rightX, 0.0f, -1.0f, 1.0f, iR, iT, innerLeg, cornerInnerStrokePath);
+        addCorner(0.0f, h, 1.0f, -1.0f, iL, iB, innerLeg, cornerInnerStrokePath);
+        addCorner(rightX, h, -1.0f, -1.0f, iR, iB, innerLeg, cornerInnerStrokePath);
 
-        const float mid = m + leg * 0.5f;
-        cornerViaPath.addEllipse(mid - viaR, mid - viaR, viaR * 2.0f, viaR * 2.0f);
-        cornerViaPath.addEllipse(rightX - mid - viaR, mid - viaR, viaR * 2.0f, viaR * 2.0f);
-        cornerViaPath.addEllipse(mid - viaR, h - mid - viaR, viaR * 2.0f, viaR * 2.0f);
-        cornerViaPath.addEllipse(rightX - mid - viaR, h - mid - viaR, viaR * 2.0f, viaR * 2.0f);
+        cornerViaPath.addEllipse(mL + leg * 0.5f - viaR, mT + leg * 0.5f - viaR, viaR * 2.0f, viaR * 2.0f);
+        cornerViaPath.addEllipse(rightX - mR - leg * 0.5f - viaR, mT + leg * 0.5f - viaR, viaR * 2.0f, viaR * 2.0f);
+        cornerViaPath.addEllipse(mL + leg * 0.5f - viaR, h - mB - leg * 0.5f - viaR, viaR * 2.0f, viaR * 2.0f);
+        cornerViaPath.addEllipse(rightX - mR - leg * 0.5f - viaR, h - mB - leg * 0.5f - viaR, viaR * 2.0f, viaR * 2.0f);
     }
 
     void paint(juce::Graphics& g) override
@@ -325,24 +338,22 @@ public:
                                                          static_cast<float>(cacheDetuneW),
                                                          static_cast<float>(cacheHeight)));
 
-        // 3. Divider between scope and detune meter (piano/scope divider is in the tile)
+        // 3. Divider between scope and detune meter (piano/scope divider is
+        // in the tile). kLineMid thick, centre snapped for its width.
+        const float divW = sd::ui::kLineMid * s;
         g.setColour(pal.textMain);
-        g.fillRect(detuneX - 0.75f, 0.0f, 1.5f, heightF);
+        g.fillRect(sd::ui::snapForWidth(detuneX, divW) - divW * 0.5f, 0.0f, divW, heightF);
 
         // 3b. Zone D corner decor: double 45-degree chamfer lines (main
-        // 2.0 px + inner 1.0 px) + a 3.0 px via at each scope corner,
+        // kLineMain + inner kLineSub) + a 3.0 px via at each scope corner,
         // cached in resized(). Drawn after the static background but before
         // the C-note labels, trajectories and detune readout, so the decor
         // never covers waveform or numeric content.
         if (cornerStrokePath.isEmpty())
             rebuildCornerDecor();
         g.setColour(pal.borderLine);
-        g.strokePath(cornerInnerStrokePath,
-                     juce::PathStrokeType(1.0f * s, juce::PathStrokeType::mitered,
-                                          juce::PathStrokeType::butt));
-        g.strokePath(cornerStrokePath,
-                     juce::PathStrokeType(2.0f * s, juce::PathStrokeType::mitered,
-                                          juce::PathStrokeType::butt));
+        g.strokePath(cornerInnerStrokePath, sd::ui::strokeType(sd::ui::kLineSub, s));
+        g.strokePath(cornerStrokePath, sd::ui::strokeType(sd::ui::kLineMain, s));
         g.setColour(pal.mainAccent);
         g.fillPath(cornerViaPath);
 
@@ -359,10 +370,18 @@ public:
             g.setColour(pal.mainAccent);
             g.fillRect(1.0f, yTgt - laneHeightQ * 0.5f, pianoW - 2.0f, laneHeightQ);
 
-            // Highlight frame at the right end of the target lane
+            // Highlight frame at the right end of the target lane. The
+            // rect edges are snapped onto pixel boundaries: drawRect draws
+            // its stroke inside the rect, so boundary-snapped edges keep
+            // the full stroke width inside the frame instead of centring
+            // it on a fractional edge.
             const float frameW = 48.0f * s;
-            g.drawRect(scopeX + scopeW - frameW, yTgt - laneHeightQ * 0.5f,
-                       frameW, laneHeightQ, juce::jmax(1.5f, 2.0f * s));
+            const float fx0 = std::round(scopeX + scopeW - frameW);
+            const float fx1 = std::round(scopeX + scopeW);
+            const float fy0 = std::round(yTgt - laneHeightQ * 0.5f);
+            const float fy1 = std::round(yTgt + laneHeightQ * 0.5f);
+            g.drawRect(fx0, fy0, fx1 - fx0, fy1 - fy0,
+                       sd::ui::strokeWidth(sd::ui::kLineMain, s));
         }
 
         for (int note = noteLo; note <= noteHi; ++note)
@@ -393,7 +412,7 @@ public:
             const float yInEnd = midiToYPos(latestPacket.pitchInMidi);
             g.setColour(pal.textMain);
             g.drawEllipse(xEnd - dotR, yInEnd - dotR, dotR * 2.0f, dotR * 2.0f,
-                          juce::jmax(1.2f, 1.5f * s));
+                          sd::ui::strokeWidth(sd::ui::kLineMid, s));
 
             const float yCorrEnd = midiToYPos(latestPacket.pitchCorrected);
             g.setColour(pal.mainAccent);
@@ -485,13 +504,14 @@ private:
         return geo;
     }
 
-    static bool paletteEquals(const ColorPalette& a, const ColorPalette& b) noexcept
+    static bool paletteEquals(const sd::ui::ThemePalette& a, const sd::ui::ThemePalette& b) noexcept
     {
         return a.baseBg == b.baseBg && a.sidebarBg == b.sidebarBg
             && a.mainAccent == b.mainAccent && a.subDecor == b.subDecor
             && a.textMain == b.textMain && a.textInverted == b.textInverted
             && a.headerBandBg == b.headerBandBg && a.borderLine == b.borderLine
-            && a.textDisabled == b.textDisabled;
+            && a.textDisabled == b.textDisabled && a.postFill == b.postFill
+            && a.grMid == b.grMid && a.grHigh == b.grHigh;
     }
 
     void ensureBackgroundCache()
@@ -627,39 +647,52 @@ private:
                 }
             }
 
-            // Semitone boundary lines: B-C (i=0) and E-F (i=7) are 1.5 px solid,
-            // the rest are 1 px. They span piano + scope so both stay aligned.
-            // Thicknesses are logical px scaled by the render scale.
+            // Semitone boundary lines: B-C (i=0) and E-F (i=7) are 1.5 px
+            // solid emphasis lines, the rest are hairlines. They span piano
+            // + scope so both stay aligned. Grid hairlines are not raised
+            // to the line-width hierarchy: they are drawn as exactly one
+            // physical pixel (snapForWidthScaled with a 1/rs logical width
+            // puts the centre on a physical pixel centre, drawLine
+            // thickness 1.0 in this physical-pixel space). The emphasis
+            // lines keep their 1.5 logical px, centre snapped onto a
+            // physical pixel boundary.
+            const float wStrong = sd::ui::kLineMid * rs;
             for (int i = 0; i < 12; ++i)
             {
-                const float y = (static_cast<float>(i) + 0.5f) * laneHq;
+                const float yLogical = (static_cast<float>(i) + 0.5f) * laneHeightQ;
                 if (i == 0 || i == 7)
                 {
+                    const float cy = sd::ui::snapForWidthScaled(yLogical, 1.5f, rs) * rs;
                     g.setColour(pal.textMain);
-                    g.fillRect(0.0f, std::round(y) - 0.75f * rs, static_cast<float>(tileW), 1.5f * rs);
+                    g.drawLine(0.0f, cy, static_cast<float>(tileW), cy, 1.5f * rs);
                 }
                 else
                 {
+                    const float cy = sd::ui::snapForWidthScaled(yLogical, 1.0f / rs, rs) * rs;
                     g.setColour(pal.borderLine);
-                    g.fillRect(0.0f, std::round(y) - 0.5f * rs, static_cast<float>(tileW), 1.0f * rs);
+                    g.drawLine(0.0f, cy, static_cast<float>(tileW), cy, 1.0f);
                 }
             }
 
             // Exact 0-cent center lines (dotted), one per lane, scope column only.
             // In the 24-semitone view the dotted grid is dense, so the dots are
             // drawn at half alpha there; the 14-semitone view is unchanged.
+            // Hairlines: one physical pixel, centres snapped like the weak
+            // boundary lines above.
             const float dashPattern[2] = { 2.0f * rs, 3.0f * rs };
             g.setColour(cacheSpan == kWideSpanSemitones ? pal.subDecor.withAlpha(0.5f) : pal.subDecor);
             for (int j = 0; j <= 12; ++j)
             {
-                const float y = static_cast<float>(j) * laneHq;
+                const float yLogical = static_cast<float>(j) * laneHeightQ;
+                const float y = sd::ui::snapForWidthScaled(yLogical, 1.0f / rs, rs) * rs;
                 g.drawDashedLine(juce::Line<float>(pPianoW, y, static_cast<float>(tileW), y),
-                                 dashPattern, 2);
+                                 dashPattern, 2, 1.0f);
             }
 
-            // Piano/scope divider
+            // Piano/scope divider (kLineMid, centre snapped in physical pixels)
+            const float divX = sd::ui::snapForWidthScaled(pianoW, sd::ui::kLineMid, rs) * rs;
             g.setColour(pal.textMain);
-            g.fillRect(pPianoW - 0.75f * rs, 0.0f, 1.5f * rs, static_cast<float>(tileH));
+            g.fillRect(divX - wStrong * 0.5f, 0.0f, wStrong, static_cast<float>(tileH));
         }
 
         detuneImage = juce::Image(juce::Image::RGB, detuneWI, heightI, true);
@@ -682,11 +715,23 @@ private:
 
             const auto geo = getDetuneGeometry(pDetuneW, heightF, ps);
 
-            // Track background + outline
+            // Track background + outline. The rect edges are snapped onto
+            // physical pixel boundaries (drawRect draws its stroke inside
+            // the rect, so snapped edges keep the full stroke width
+            // inside); the fill uses the same snapped rect so it cannot
+            // peek past the outline. The dynamic fill in
+            // paintDetuneDynamic insets by kLineSub logical px from the
+            // unsnapped geometry, so it can differ from this outline by
+            // at most half a physical pixel.
+            const float tx0 = std::round(geo.barX);
+            const float tx1 = std::round(geo.barX + geo.barW);
+            const float ty0 = std::round(geo.meterBox.getY());
+            const float ty1 = std::round(geo.meterBox.getBottom());
             g.setColour(pal.subDecor);
-            g.fillRect(geo.barX, geo.meterBox.getY(), geo.barW, geo.meterBox.getHeight());
+            g.fillRect(tx0, ty0, tx1 - tx0, ty1 - ty0);
             g.setColour(pal.borderLine);
-            g.drawRect(geo.barX, geo.meterBox.getY(), geo.barW, geo.meterBox.getHeight(), 1.0f * rs);
+            g.drawRect(tx0, ty0, tx1 - tx0, ty1 - ty0,
+                       sd::ui::kLineSub * rs);
 
             // Side scale labels (+50 / 0 / -50). The labels end 4 px left of
             // the bar (label width 28 px, bar starts at 32 px).
@@ -703,15 +748,17 @@ private:
                                                      labelW, 10.0f * ps),
                        juce::Justification::centredRight, false);
 
-            // Bold 0-cent divider line
+            // Bold 0-cent divider line (kLineMid, centre snapped in
+            // physical pixels)
+            const float divCy = sd::ui::snapForWidthScaled(geo.centerY / rs, sd::ui::kLineMid, rs) * rs;
             g.setColour(pal.textMain);
-            g.fillRect(geo.barX - 2.0f * ps, geo.centerY - 0.75f * rs,
-                       geo.barW + 4.0f * ps, 1.5f * rs);
+            g.fillRect(geo.barX - 2.0f * ps, divCy - sd::ui::kLineMid * rs * 0.5f,
+                       geo.barW + 4.0f * ps, sd::ui::kLineMid * rs);
         }
     }
 
     void paintTrajectories(juce::Graphics& g, const juce::Rectangle<float>& area,
-                           float minMidi, float maxMidi, const ColorPalette& pal, float s)
+                           float minMidi, float maxMidi, const sd::ui::ThemePalette& pal, float s)
     {
         juce::Graphics::ScopedSaveState clip(g);
         g.reduceClipRegion(area.toNearestInt());
@@ -773,7 +820,7 @@ private:
         juce::ignoreUnused(minMidi, maxMidi);
     }
 
-    void paintDetuneDynamic(juce::Graphics& g, float detuneX, const ColorPalette& pal, float s)
+    void paintDetuneDynamic(juce::Graphics& g, float detuneX, const sd::ui::ThemePalette& pal, float s)
     {
         const float detuneW = 56.0f * s;
         const float heightF = static_cast<float>(getHeight());
@@ -786,17 +833,19 @@ private:
             const float frac  = cents / 50.0f;
             const float magH  = std::abs(frac) * geo.halfBarH;
 
+            // The fill sits inside the cached track outline, so its inset
+            // matches the outline width (kLineSub, logical px).
             if (cents >= 0.0f)
             {
                 g.setColour(pal.mainAccent);
-                g.fillRect(detuneX + geo.barX + 1.0f, geo.centerY - magH,
-                           geo.barW - 2.0f, std::max(1.5f, magH));
+                g.fillRect(detuneX + geo.barX + sd::ui::kLineSub, geo.centerY - magH,
+                           geo.barW - 2.0f * sd::ui::kLineSub, std::max(sd::ui::kLineMid * s, magH));
             }
             else
             {
                 g.setColour(pal.headerBandBg);
-                g.fillRect(detuneX + geo.barX + 1.0f, geo.centerY,
-                           geo.barW - 2.0f, std::max(1.5f, magH));
+                g.fillRect(detuneX + geo.barX + sd::ui::kLineSub, geo.centerY,
+                           geo.barW - 2.0f * sd::ui::kLineSub, std::max(sd::ui::kLineMid * s, magH));
             }
         }
 
@@ -854,7 +903,7 @@ private:
     float cacheRenderScale = 1.0f;
     int cacheSpan = 0;
     std::array<bool, 12> cacheScaleMask {};
-    ColorPalette cachePalette {};
+    sd::ui::ThemePalette cachePalette {};
 
     float laneHeightQ = 24.7f; // px per semitone = tileHeightPx / 12
     int tileHeightPx = 297;
@@ -863,8 +912,8 @@ private:
     juce::Path targetPath;
     juce::Path correctedPath;
 
-    // Zone D corner decor cache (rebuilt in resized()): main 2.0 px
-    // chamfers, inner 1.0 px chamfers, and the corner vias
+    // Zone D corner decor cache (rebuilt in resized()): main kLineMain
+    // chamfers, inner kLineSub chamfers, and the corner vias
     juce::Path cornerStrokePath;
     juce::Path cornerInnerStrokePath;
     juce::Path cornerViaPath;
