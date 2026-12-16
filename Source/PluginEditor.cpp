@@ -158,6 +158,11 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
     }
 
     scalePresetButton.setClickingTogglesState(false);
+    // Priority 24: SCALE PRESET is a stateless single action (it only
+    // opens the preset menu), so it carries the corner-triangle
+    // marker. The preset pills and the A/B button show state
+    // (current preset / active slot) and stay unmarked.
+    scalePresetButton.getProperties().set("singleAction", true);
     scalePresetButton.onClick = [this] { showScalePresetMenu(); };
     addAndMakeVisible(scalePresetButton);
 
@@ -826,14 +831,13 @@ void SDTuneAudioProcessorEditor::rebuildDeckDecorPath()
 
 void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath(float renderScale)
 {
-    sidebarDecorDarkFillPath.clear();
     sidebarDecorLightFillPath.clear();
     sidebarDecorSubFillPath.clear();
     sidebarDecorWhite2Path.clear();
     sidebarDecorWhite1Path.clear();
     sidebarDecorSub1Path.clear();
-    sidebarDecorDark15Path.clear();
     sidebarDecorWhite15Path.clear();
+    sidebarDecorAccentInnerPath.clear();
 
     // Uniform scale for all decor geometry and stroke widths (the window
     // aspect is fixed, so scaleX == scaleY in practice, but decor must not
@@ -869,10 +873,11 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath(float renderScale)
         const float cx = sbW - 22.0f * sc;
         const float cy = 24.0f * sc;
         const float rTop = 10.0f * sc;
-        sdtune::decor::addRosetteCell(&sidebarDecorDarkFillPath, nullptr, nullptr,
-                              nullptr, &sidebarDecorWhite15Path,
-                              { cx, cy }, rTop, 0);
-        sd::ui::addHexagon(sidebarDecorSubFillPath, cx, cy, rTop * 0.58f);
+        // Priority 20: the former headerBandBg cell is now an accent
+        // cell (subDecor fill, white outline, mainAccent inner frame).
+        sdtune::decor::addRosetteCell(&sidebarDecorSubFillPath, &sidebarDecorLightFillPath,
+                              &sidebarDecorWhite15Path, &sidebarDecorAccentInnerPath,
+                              { cx, cy }, rTop, true, 3.0f * sc);
 
         // Main frame line (kLineMain, pixel-snapped) + auxiliary parallel
         // line (kLineSub, subDecor) offset 3.5 px inward. The offset
@@ -1001,9 +1006,11 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath(float renderScale)
             addVia(sidebarDecorLightFillPath, stairPts[i].x, stairPts[i].y, 1.8f * sc);
 
         // Framed dense honeycomb rosette: 6 cells, uniform R = 11 px,
-        // gap = 2.2 px, 2 columns x 3 rows on the exact hex lattice. The
-        // centre 2 cells are headerBandBg fill, the surrounding 4 are
-        // textInverted fill with a dark outline. The rosette is enclosed
+        // gap = 2.2 px, 2 columns x 3 rows on the exact hex lattice.
+        // Priority 20: the centre 2 cells are subDecor accent cells,
+        // the surrounding 4 are textInverted cells; every cell has a
+        // textInverted outline and a mainAccent inner second frame
+        // (no headerBandBg fill). The rosette is enclosed
         // by a double parallel chamfered frame (main kLineMain white, aux
         // kLineSub subDecor 3.5 px inside, chamfer corrected with
         // tan(22.5 deg)) with gussets at the top-left (outside) and
@@ -1035,10 +1042,10 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath(float renderScale)
             for (int row = 0; row < 3; ++row)
             {
                 const auto centre = sd::ui::hexCellCenter(hexOrigin, col, row, hexR, hexGap);
-                const int style = (row == 1) ? 0 : 1; // centre 2 cells dark
-                sdtune::decor::addRosetteCell(&sidebarDecorDarkFillPath, &sidebarDecorLightFillPath,
-                                      nullptr, &sidebarDecorDark15Path,
-                                      &sidebarDecorWhite15Path, centre, hexR, style);
+                const bool accentCell = (row == 1); // centre 2 cells accent
+                sdtune::decor::addRosetteCell(&sidebarDecorSubFillPath, &sidebarDecorLightFillPath,
+                                      &sidebarDecorWhite15Path, &sidebarDecorAccentInnerPath,
+                                      centre, hexR, accentCell, 3.0f * sc);
             }
         }
         sidebarFadeViaTopA = { 98.0f * sc, 410.0f * sc };
@@ -1077,6 +1084,122 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath(float renderScale)
         sd::ui::addCornerGusset(sidebarDecorWhite1Path, snapSub(10.0f * sc), snapSub(590.0f * sc),
                                 1.0f, -1.0f, 14.0f * sc, true, 5.0f * sc / sqrt2p1);
         sidebarFadeViaTopB = { sbW - 18.0f * sc, 552.0f * sc };
+
+        // Density pass (priority 22): the motifs above used to sit as
+        // isolated islands with wide empty orange between them (the
+        // strip right of the rosette frame, the gaps between the Y,
+        // staircase, frame and buses, and the bottom field). The
+        // ties below connect them with the existing vocabulary only:
+        // double 45-degree traces, honeycomb cells in the priority-20
+        // white/subDecor policy, vias and double corner gussets. All
+        // geometry goes into the same cached paths, so it is rendered
+        // into the sidebar static image with the rest of the decor.
+        // Sidebar width and colours are unchanged.
+        auto addMainSeg = [this](juce::Point<float> a, juce::Point<float> b) {
+            sidebarDecorWhite2Path.startNewSubPath(a);
+            sidebarDecorWhite2Path.lineTo(b);
+        };
+        auto addDoubleSeg = [this, sc](juce::Point<float> a, juce::Point<float> b) {
+            const juce::Point<float> pts[2] = { a, b };
+            sidebarDecorWhite2Path.startNewSubPath(a);
+            sidebarDecorWhite2Path.lineTo(b);
+            sd::ui::addOffsetPolyline(sidebarDecorSub1Path, pts, 2, -3.5f * sc);
+        };
+        auto addCell = [this, sc](float cellCx, float cellCy, float cellR, bool accent) {
+            sdtune::decor::addRosetteCell(&sidebarDecorSubFillPath, &sidebarDecorLightFillPath,
+                                  &sidebarDecorWhite15Path, &sidebarDecorAccentInnerPath,
+                                  { cellCx, cellCy }, cellR, accent, 3.0f * sc);
+        };
+
+        const float frameRight = frameX + frameW;
+        const float frameBottom = frameY + frameH;
+
+        // Y branches -> staircase: left branch jogs at 45 degrees onto
+        // the staircase corner (44, 330); right branch runs straight
+        // onto the corner (84, 344).
+        {
+            const float jogDy = 4.0f * sc; // 45-degree jog: dx == dy
+            const juce::Point<float> jogPts[3] = {
+                { branchLX, 312.0f * sc },
+                { branchLX, 330.0f * sc - jogDy },
+                { branchLX - jogDy, 330.0f * sc }
+            };
+            sidebarDecorWhite2Path.startNewSubPath(jogPts[0]);
+            sidebarDecorWhite2Path.lineTo(jogPts[1]);
+            sidebarDecorWhite2Path.lineTo(jogPts[2]);
+            sd::ui::addOffsetPolyline(sidebarDecorSub1Path, jogPts, 3, -3.5f * sc);
+        }
+        addDoubleSeg({ branchRX, 312.0f * sc }, { branchRX, 344.0f * sc });
+        addVia(sidebarDecorLightFillPath, branchRX, 344.0f * sc, 1.8f * sc);
+
+        // Flank cells beside the Y, tied up to the flank traces.
+        addCell(24.0f * sc, 300.0f * sc, 8.0f * sc, false);
+        addCell(116.0f * sc, 300.0f * sc, 8.0f * sc, true);
+        addMainSeg({ snapMain(24.0f * sc), flankY }, { snapMain(24.0f * sc), 292.0f * sc });
+        addMainSeg({ snapMain(116.0f * sc), flankY }, { snapMain(116.0f * sc), 292.0f * sc });
+        addVia(sidebarDecorLightFillPath, snapMain(24.0f * sc), flankY, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, snapMain(116.0f * sc), flankY, 1.8f * sc);
+
+        // Staircase -> rosette frame top edge.
+        addDoubleSeg({ 56.0f * sc, 344.0f * sc }, { 56.0f * sc, frameY });
+        addDoubleSeg({ 98.0f * sc, 358.0f * sc }, { 98.0f * sc, frameY });
+        addVia(sidebarDecorLightFillPath, 56.0f * sc, 344.0f * sc, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, 98.0f * sc, 358.0f * sc, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, 56.0f * sc, frameY, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, 98.0f * sc, frameY, 1.8f * sc);
+
+        // Left of the frame: accent cell tied to the frame's left edge.
+        addCell(14.0f * sc, 434.0f * sc, 8.0f * sc, true);
+        addMainSeg({ snapMain(14.0f * sc), 402.0f * sc }, { snapMain(14.0f * sc), 426.0f * sc });
+        addMainSeg({ snapMain(14.0f * sc), 442.0f * sc }, { snapMain(14.0f * sc), 466.0f * sc });
+        addMainSeg({ 22.0f * sc, 434.0f * sc }, { frameX, 434.0f * sc });
+        addVia(sidebarDecorLightFillPath, snapMain(14.0f * sc), 402.0f * sc, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, snapMain(14.0f * sc), 466.0f * sc, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, frameX, 434.0f * sc, 1.8f * sc);
+
+        // Right of the frame: two cells on a vertical tie, connected
+        // to the frame's right edge, with a gusset at the lower right.
+        addCell(136.0f * sc, 424.0f * sc, 10.0f * sc, false);
+        addCell(136.0f * sc, 456.0f * sc, 10.0f * sc, true);
+        addMainSeg({ frameRight, 424.0f * sc }, { 126.0f * sc, 424.0f * sc });
+        addMainSeg({ frameRight, 456.0f * sc }, { 126.0f * sc, 456.0f * sc });
+        addMainSeg({ snapMain(136.0f * sc), 400.0f * sc }, { snapMain(136.0f * sc), 414.0f * sc });
+        addMainSeg({ snapMain(136.0f * sc), 434.0f * sc }, { snapMain(136.0f * sc), 446.0f * sc });
+        addMainSeg({ snapMain(136.0f * sc), 466.0f * sc }, { snapMain(136.0f * sc), frameBottom });
+        addVia(sidebarDecorLightFillPath, frameRight, 424.0f * sc, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, frameRight, 456.0f * sc, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, snapMain(136.0f * sc), 400.0f * sc, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, snapMain(136.0f * sc), frameBottom, 1.8f * sc);
+        sd::ui::addCornerGusset(sidebarDecorWhite1Path, snapSub(152.0f * sc), snapSub(480.0f * sc),
+                                -1.0f, -1.0f, 12.0f * sc, true, 4.0f * sc / sqrt2p1);
+
+        // Frame bottom -> bus 1.
+        addDoubleSeg({ 56.0f * sc, frameBottom }, { 56.0f * sc, bus1Y1 });
+        addDoubleSeg({ 98.0f * sc, frameBottom }, { 98.0f * sc, bus1Y1 });
+        addDoubleSeg({ 136.0f * sc, frameBottom }, { 136.0f * sc, bus1Y2 });
+        addVia(sidebarDecorLightFillPath, 56.0f * sc, bus1Y1, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, 98.0f * sc, bus1Y1, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, 136.0f * sc, bus1Y2, 1.8f * sc);
+
+        // Bottom field: two vertical buses and a bottom trace frame a
+        // pair of cells; a fade via column fills the centre gap
+        // between the two buses; a gusset mirrors the bottom-left one
+        // (placed clear of the fade via column B rings).
+        addDoubleSeg({ 26.0f * sc, bus1Y1 }, { 26.0f * sc, 578.0f * sc });
+        addDoubleSeg({ 124.0f * sc, bus1Y2 }, { 124.0f * sc, 578.0f * sc });
+        addDoubleSeg({ 26.0f * sc, 578.0f * sc }, { 136.0f * sc, 578.0f * sc });
+        addVia(sidebarDecorLightFillPath, 26.0f * sc, bus1Y1, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, 26.0f * sc, bus2Y1, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, 124.0f * sc, bus1Y2, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, 124.0f * sc, bus2Y2, 1.8f * sc);
+        addVia(sidebarDecorLightFillPath, 80.0f * sc, 578.0f * sc, 1.8f * sc);
+        addCell(64.0f * sc, 562.0f * sc, 9.0f * sc, true);
+        addCell(96.0f * sc, 562.0f * sc, 9.0f * sc, false);
+        addMainSeg({ 64.0f * sc, 571.0f * sc }, { 64.0f * sc, 578.0f * sc });
+        addMainSeg({ 96.0f * sc, 571.0f * sc }, { 96.0f * sc, 578.0f * sc });
+        sd::ui::addCornerGusset(sidebarDecorWhite1Path, snapSub(156.0f * sc), snapSub(592.0f * sc),
+                                -1.0f, -1.0f, 10.0f * sc, true, 3.5f * sc / sqrt2p1);
+        sidebarFadeViaTopC = { 80.0f * sc, 518.0f * sc };
     }
 }
 
@@ -1145,10 +1268,12 @@ void SDTuneAudioProcessorEditor::rebuildSidebarStaticImage(float sidebarW, float
             g.strokePath(path, sd::ui::decorStroke(width));
         };
 
+        // Priority 20: honeycomb cells use only the subDecor /
+        // textInverted fills with textInverted outlines and
+        // mainAccent inner frames; no headerBandBg decor fill or
+        // outline remains.
         g.setColour(pal.subDecor);
         g.fillPath(sidebarDecorSubFillPath);
-        g.setColour(pal.headerBandBg);
-        g.fillPath(sidebarDecorDarkFillPath);
         g.setColour(pal.textInverted);
         g.fillPath(sidebarDecorLightFillPath);
 
@@ -1156,16 +1281,17 @@ void SDTuneAudioProcessorEditor::rebuildSidebarStaticImage(float sidebarW, float
         stroke(sidebarDecorSub1Path, sd::ui::strokeWidth(sd::ui::kLineSub, scale));
         g.setColour(pal.textInverted);
         stroke(sidebarDecorWhite1Path, sd::ui::strokeWidth(sd::ui::kLineSub, scale));
-        g.setColour(pal.headerBandBg);
-        stroke(sidebarDecorDark15Path, sd::ui::strokeWidth(sd::ui::kLineMid, scale));
-        g.setColour(pal.textInverted);
         stroke(sidebarDecorWhite15Path, sd::ui::strokeWidth(sd::ui::kLineMid, scale));
+        g.setColour(pal.mainAccent);
+        stroke(sidebarDecorAccentInnerPath, sd::ui::strokeWidth(sd::ui::kLineSub, scale));
+        g.setColour(pal.textInverted);
         stroke(sidebarDecorWhite2Path, sd::ui::strokeWidth(sd::ui::kLineMain, scale));
 
-        // Stepped fade via arrays (inside the rosette frame and at the
-        // lower right of the sidebar)
+        // Stepped fade via arrays (inside the rosette frame, at the
+        // lower right of the sidebar, and between the bottom buses)
         sd::ui::drawFadeVias(g, sidebarFadeViaTopA.x, sidebarFadeViaTopA.y, 11.0f, scale, pal.textInverted);
         sd::ui::drawFadeVias(g, sidebarFadeViaTopB.x, sidebarFadeViaTopB.y, 11.0f, scale, pal.textInverted);
+        sd::ui::drawFadeVias(g, sidebarFadeViaTopC.x, sidebarFadeViaTopC.y, 11.0f, scale, pal.textInverted);
     }
 
     // Sidebar boundary (SD-EQ): textMain kLineMain line + mainAccent via
@@ -1179,45 +1305,58 @@ void SDTuneAudioProcessorEditor::rebuildSidebarStaticImage(float sidebarW, float
     g.fillEllipse(sidebarW - 2.8f * scaleX, heightF - 2.2f * scaleY - 3.6f * scale,
                   3.6f * scale, 3.6f * scale);
 
-    // Sidebar title & spec tag (fonts are base sizes; the LookAndFeel scales them)
-    g.setColour(pal.textInverted);
+    // Sidebar title & spec tag (fonts are base sizes; the LookAndFeel
+    // scales them, with the 10.5 px floor of priority 4). Priority 19:
+    // headings and labels on the sidebarBg orange are textMain; the
+    // headerBandBg spec-tag bands keep white text. Priority 4: the
+    // 10.5 px Audiowide small headings use monoFont instead, and the
+    // text frames carry height floors so the floored fonts keep
+    // their padding at the minimum window size.
+    g.setColour(pal.textMain);
     g.setFont(lookAndFeel.displayFont(22.0f));
     g.drawFittedText("SD-Tune", juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(10.0f * scaleY),
                                                        juce::roundToInt(sidebarW - 26.0f * scaleX), juce::roundToInt(27.0f * scaleY)),
                      juce::Justification::centredLeft, 1, 0.88f);
 
-    g.setFont(lookAndFeel.displayFont(10.5f));
+    g.setFont(lookAndFeel.monoFont(10.5f));
     g.drawFittedText("PITCH & HARMONY", juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(38.0f * scaleY),
-                                                               juce::roundToInt(sidebarW - 22.0f * scaleX), juce::roundToInt(13.0f * scaleY)),
+                                                               juce::roundToInt(sidebarW - 22.0f * scaleX), juce::roundToInt(juce::jmax(13.0f * scaleY, 12.0f))),
                      juce::Justification::centredLeft, 1, 0.88f);
 
+    // The fitted-text minimum scales below (0.80 / 0.75) let the long
+    // mono tags stay fully visible at the minimum size, where the
+    // 10.5 px floor makes them wider than the sidebar: at 720 px
+    // wide the tag rect is 100.5 px and the texts need about 121 px
+    // and 126 px unsqueezed (Share Tech Mono at the floored size).
+    const float yinBandH = juce::jmax(14.0f * scaleY, 13.0f);
     g.setColour(pal.headerBandBg);
-    g.fillRect(11.0f * scaleX, 54.0f * scaleY, sidebarW - 24.0f * scaleX, 14.0f * scaleY);
+    g.fillRect(11.0f * scaleX, 54.0f * scaleY, sidebarW - 24.0f * scaleX, yinBandH);
     g.setColour(pal.textInverted);
     g.setFont(lookAndFeel.monoFont(10.5f));
     g.drawFittedText("YIN + PSOLA // DUAL TONE",
                      juce::Rectangle<int>(juce::roundToInt(14.0f * scaleX), juce::roundToInt(54.0f * scaleY),
-                                          juce::roundToInt(sidebarW - 30.0f * scaleX), juce::roundToInt(14.0f * scaleY)),
-                     juce::Justification::centredLeft, 1, 0.88f);
+                                          juce::roundToInt(sidebarW - 30.0f * scaleX), juce::roundToInt(yinBandH)),
+                     juce::Justification::centredLeft, 1, 0.80f);
 
     // Sidebar Monitors labels (values are drawn per repaint in paint())
-    g.setColour(pal.textInverted);
-    g.setFont(lookAndFeel.displayFont(10.5f));
-    g.drawText("DETECTED PITCH", juce::Rectangle<float>(11.0f * scaleX, 82.0f * scaleY, sidebarW - 22.0f * scaleX, 13.0f * scaleY),
+    g.setColour(pal.textMain);
+    g.setFont(lookAndFeel.monoFont(10.5f));
+    g.drawText("DETECTED PITCH", juce::Rectangle<float>(11.0f * scaleX, 82.0f * scaleY, sidebarW - 22.0f * scaleX, juce::jmax(13.0f * scaleY, 11.5f)),
                juce::Justification::centredLeft, false);
-    g.drawText("TARGET NOTE", juce::Rectangle<float>(11.0f * scaleX, 130.0f * scaleY, sidebarW - 22.0f * scaleX, 13.0f * scaleY),
+    g.drawText("TARGET NOTE", juce::Rectangle<float>(11.0f * scaleX, 130.0f * scaleY, sidebarW - 22.0f * scaleX, juce::jmax(13.0f * scaleY, 11.5f)),
                juce::Justification::centredLeft, false);
 
     // Sidebar Micro-tag for PDC fixed latency (below the CALIB control),
     // on a headerBandBg spec-tag band like the "YIN + PSOLA" tag above
+    const float pdcBandH = juce::jmax(16.0f * scaleY, 14.0f);
     g.setColour(pal.headerBandBg);
-    g.fillRect(11.0f * scaleX, 240.0f * scaleY, sidebarW - 24.0f * scaleX, 16.0f * scaleY);
+    g.fillRect(11.0f * scaleX, 240.0f * scaleY, sidebarW - 24.0f * scaleX, pdcBandH);
     g.setColour(pal.textInverted);
     g.setFont(lookAndFeel.monoFont(10.5f));
     g.drawFittedText("16.0 ms PDC // ZERO-ALLOC",
                      juce::Rectangle<int>(juce::roundToInt(14.0f * scaleX), juce::roundToInt(240.0f * scaleY),
-                                          juce::roundToInt(sidebarW - 30.0f * scaleX), juce::roundToInt(16.0f * scaleY)),
-                     juce::Justification::centredLeft, 1, 0.88f);
+                                          juce::roundToInt(sidebarW - 30.0f * scaleX), juce::roundToInt(pdcBandH)),
+                     juce::Justification::centredLeft, 1, 0.75f);
 }
 
 void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
@@ -1240,8 +1379,9 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
     if (sidebarStaticImage.isValid())
         g.drawImage(sidebarStaticImage, juce::Rectangle<float>(0.0f, 0.0f, sidebarW, static_cast<float>(getHeight())));
 
-    // Sidebar Monitors: DETECTED PITCH & TARGET NOTE (dynamic values, L6)
-    g.setColour(pal.textInverted);
+    // Sidebar Monitors: DETECTED PITCH & TARGET NOTE (dynamic values,
+    // L6). Priority 19: values on the sidebarBg orange are textMain.
+    g.setColour(pal.textMain);
     g.setFont(lookAndFeel.displayFont(18.0f));
     g.drawFittedText(getDetectedPitchReadoutCached(),
                      juce::Rectangle<int>(juce::roundToInt(11.0f * scaleX), juce::roundToInt(96.0f * scaleY),
@@ -1271,7 +1411,9 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
         }
         g.setColour(pal.textInverted);
         g.fillRoundedRectangle(badgeRect, badgeCorner);
-        g.setColour(pal.sidebarBg);
+        // Priority 19: the voiced badge text was sidebarBg orange on
+        // white (2.16:1); textMain keeps the same badge readable.
+        g.setColour(pal.textMain);
     }
     else
     {
@@ -1308,7 +1450,11 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
     {
         const juce::Font scaleFont = lookAndFeel.monoFont(12.0f);
         juce::String scaleText = getScaleNameText();
-        if (juce::GlyphArrangement::getStringWidth(scaleFont, scaleText) * 0.88f
+        // Priority 4: at the minimum size the 10.5 px font floor
+        // widens this readout (78 px rect), so the preset-only
+        // fallback triggers earlier and the fitted squeeze may go
+        // to 0.80 instead of truncating the preset name.
+        if (juce::GlyphArrangement::getStringWidth(scaleFont, scaleText) * 0.85f
                 > static_cast<float>(header.readoutRect.getWidth()))
             scaleText = getScalePresetShortName(lastScalePresetIdx);
         // The badge block above leaves textInverted (white) set; the
@@ -1316,7 +1462,7 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
         // main text colour before drawing.
         g.setColour(pal.textMain);
         g.setFont(scaleFont);
-        g.drawFittedText(scaleText, header.readoutRect, juce::Justification::centredLeft, 1, 0.88f);
+        g.drawFittedText(scaleText, header.readoutRect, juce::Justification::centredLeft, 1, 0.80f);
     }
 
     // 4. Visualizer/Control Horizontal Divider & 4-Column Dividers
@@ -1446,8 +1592,15 @@ void SDTuneAudioProcessorEditor::resized()
     // (64 at base size), so it never overflows its column.
     auto placeKnob = [this, scaleX, scaleY](LabeledKnob& k, juce::Rectangle<int> cell)
     {
-        const int lblH = juce::roundToInt(16.0f * scaleY);
-        const int valH = juce::roundToInt(16.0f * scaleY);
+        // Priority 4: label and value-box heights carry a 14 px
+        // floor so the floored 10.5 px fonts keep their padding at
+        // the minimum size (cell 48x73 px there: 14 + 38 + 14 = 66
+        // plus padding). The value-box width stays capped at the
+        // cell width; the longest value text ("-12.0 dB", 8 mono
+        // characters) measures about 40 px at the floored size and
+        // fits the 48 px cell.
+        const int lblH = juce::roundToInt(juce::jmax(16.0f * scaleY, 14.0f));
+        const int valH = juce::roundToInt(juce::jmax(16.0f * scaleY, 14.0f));
         const int knobPx = juce::roundToInt(50.0f * juce::jmin(scaleX, scaleY));
         const int topPad = (cell.getHeight() - (lblH + knobPx + valH)) / 2;
         k.label.setFont(lookAndFeel.monoFont(11.5f));

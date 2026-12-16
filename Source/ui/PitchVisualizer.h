@@ -391,7 +391,10 @@ public:
                 continue;
 
             const float y = midiToYPos(static_cast<float>(note));
-            g.setColour((note == activeTarget) ? pal.textInverted : pal.textMain);
+            // Priority 19: the active-target label sits on the
+            // mainAccent highlight fill, so it is textMain like the
+            // other labels (white on #FF8C00 is only 2.33:1).
+            g.setColour(pal.textMain);
             g.setFont(lookAndFeel.monoFont(12.0f));
             g.drawText(formatMidiNoteName(note),
                        juce::Rectangle<float>(2.0f * s, y - laneHeightQ * 0.5f,
@@ -475,7 +478,9 @@ private:
         const float detuneW = 56.0f * s;
         const float scopeW = std::max(40.0f, static_cast<float>(getWidth()) - pianoW - detuneW);
         const float badgeW = 72.0f * s;
-        const float badgeH = 16.0f * s;
+        // Priority 4: the badge height carries a 14 px floor so the
+        // floored 10.5 px font keeps its padding at the minimum size.
+        const float badgeH = juce::jmax(16.0f * s, 14.0f);
         return { pianoW + scopeW - badgeW - 4.0f * s, 4.0f * s, badgeW, badgeH };
     }
 
@@ -491,7 +496,12 @@ private:
     DetuneGeometry getDetuneGeometry(float detuneW, float heightF, float s) const noexcept
     {
         DetuneGeometry geo;
-        const float readoutH = 14.0f * s;
+        // Priority 22 (T3): the readout strip is 16 px at base size
+        // (was 14) so the 12 px readout font is not cramped against
+        // the bottom edge. The 8 px bottom pad below it is
+        // unchanged, so the gap to the control deck is preserved;
+        // the meter box absorbs the 2 px.
+        const float readoutH = 16.0f * s;
         const float bottomPad = 8.0f * s;
         geo.meterBox = juce::Rectangle<float>(0.0f, 26.0f * s, detuneW,
                                               heightF - 26.0f * s - readoutH - bottomPad);
@@ -704,13 +714,16 @@ private:
             // Header pill "DETUNE" across the 56 px meter column. The font
             // scales with ps (UI scale x render scale) like the geometry,
             // so the text fits at every editor size. ps is a physical
-            // pixel scale, hence the physical font getter.
-            const float badgeH = 16.0f * ps;
+            // pixel scale, hence the physical font getter. Priority 4:
+            // the physical size carries a 10.5 px floor times the
+            // render scale (so the displayed size stays at or above
+            // 10.5 px), and the pill height carries a matching floor.
+            const float badgeH = juce::jmax(16.0f * ps, 14.0f * rs);
             const auto badgeRect = juce::Rectangle<float>(0.0f, 0.0f, pDetuneW, badgeH);
             g.setColour(pal.headerBandBg);
             g.fillRoundedRectangle(badgeRect, badgeH * 0.5f);
             g.setColour(pal.textInverted);
-            g.setFont(lookAndFeel.monoFontPhysical(11.5f * ps));
+            g.setFont(lookAndFeel.monoFontPhysical(juce::jmax(10.5f * rs, 11.5f * ps)));
             g.drawFittedText("DETUNE", badgeRect.toNearestInt(), juce::Justification::centred, 1, 0.88f);
 
             const auto geo = getDetuneGeometry(pDetuneW, heightF, ps);
@@ -735,17 +748,22 @@ private:
 
             // Side scale labels (+50 / 0 / -50). The labels end 4 px left of
             // the bar (label width 28 px, bar starts at 32 px).
+            // Priority 4: same 10.5 px physical floor as the badge;
+            // the label rects carry a 12 px (times render scale)
+            // height floor and keep their former centres (meter top
+            // + 2, centre, meter bottom - 2, all times ps).
             g.setColour(pal.textMain);
-            g.setFont(lookAndFeel.monoFontPhysical(11.5f * ps));
+            g.setFont(lookAndFeel.monoFontPhysical(juce::jmax(10.5f * rs, 11.5f * ps)));
             const float labelW = 28.0f * ps;
-            g.drawText("+50", juce::Rectangle<float>(0.0f, geo.meterBox.getY() - 3.0f * ps,
-                                                     labelW, 10.0f * ps),
+            const float labelH = juce::jmax(10.0f * ps, 12.0f * rs);
+            g.drawText("+50", juce::Rectangle<float>(0.0f, geo.meterBox.getY() + 2.0f * ps - labelH * 0.5f,
+                                                     labelW, labelH),
                        juce::Justification::centredRight, false);
-            g.drawText("0", juce::Rectangle<float>(0.0f, geo.centerY - 5.0f * ps,
-                                                   labelW, 10.0f * ps),
+            g.drawText("0", juce::Rectangle<float>(0.0f, geo.centerY - labelH * 0.5f,
+                                                   labelW, labelH),
                        juce::Justification::centredRight, false);
-            g.drawText("-50", juce::Rectangle<float>(0.0f, geo.meterBox.getBottom() - 7.0f * ps,
-                                                     labelW, 10.0f * ps),
+            g.drawText("-50", juce::Rectangle<float>(0.0f, geo.meterBox.getBottom() - 2.0f * ps - labelH * 0.5f,
+                                                     labelW, labelH),
                        juce::Justification::centredRight, false);
 
             // Bold 0-cent divider line (kLineMid, centre snapped in

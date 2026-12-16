@@ -337,20 +337,20 @@ private:
     // main frame lines kLineMain, auxiliary parallel lines kLineSub, rosette
     // cell outlines kLineMid (all times the UI scale). Path coordinates are
     // snapped in physical pixels for the sidebar image's render scale.
-    juce::Path sidebarDecorDarkFillPath;    // headerBandBg rosette cells
     juce::Path sidebarDecorLightFillPath;   // textInverted rosette cells + vias
-    juce::Path sidebarDecorSubFillPath;     // subDecor fills
+    juce::Path sidebarDecorSubFillPath;     // subDecor accent rosette cells + vias
     juce::Path sidebarDecorWhite2Path;      // textInverted stroke, kLineMain (main frames)
     juce::Path sidebarDecorWhite1Path;      // textInverted stroke, kLineSub (aux parallels, gussets)
     juce::Path sidebarDecorSub1Path;        // subDecor stroke, kLineSub (aux parallels)
-    juce::Path sidebarDecorDark15Path;      // headerBandBg stroke, kLineMid (light cell outlines)
-    juce::Path sidebarDecorWhite15Path;     // textInverted stroke, kLineMid (dark cell outlines)
+    juce::Path sidebarDecorWhite15Path;     // textInverted stroke, kLineMid (rosette cell outlines)
+    juce::Path sidebarDecorAccentInnerPath; // mainAccent stroke, kLineSub (rosette inner second frames)
 
     // Stepped fade via array anchors (top via centre, logical sidebar
     // coordinates), set in rebuildSidebarDecorPath() and drawn with
     // per-via alpha into the cached sidebar image.
     juce::Point<float> sidebarFadeViaTopA {};
     juce::Point<float> sidebarFadeViaTopB {};
+    juce::Point<float> sidebarFadeViaTopC {};
 
     // Cached Zone C deck bus-line decor (rebuilt in resized(), drawn in paint())
     juce::Path deckBusStrokePath;

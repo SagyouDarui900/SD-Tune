@@ -20,30 +20,30 @@ namespace sdtune
 namespace decor
 {
 
-// Appends one rosette cell to the fill path for its style and to the matching
-// outline path. Style 0 = dark fill (headerBandBg) with a light outline,
-// style 1 = light fill (textInverted) with a dark outline,
-// style 2 = sub fill (subDecor) with a light outline. Any of the paths may
-// be nullptr to skip that part.
-inline void addRosetteCell(juce::Path* darkFill, juce::Path* lightFill, juce::Path* subFill,
-                           juce::Path* darkOutline, juce::Path* lightOutline,
-                           juce::Point<float> centre, float radius, int style)
+// Appends one rosette cell to the path set for the shared honeycomb
+// colour policy (the path-based equivalent of
+// sd::ui::drawHoneycombCellStandard, priority 20): accent cells are
+// filled subDecor, every other cell is filled textInverted; the
+// outline is textInverted and the inner second frame is mainAccent
+// in both cases. No cell is filled headerBandBg. innerGap is the
+// scaled radial inset of the inner frame (typically 3.0f * sc).
+// Any of the paths may be nullptr to skip that part.
+inline void addRosetteCell(juce::Path* accentFill, juce::Path* lightFill,
+                           juce::Path* lightOutline, juce::Path* accentInner,
+                           juce::Point<float> centre, float radius, bool accentCell,
+                           float innerGap)
 {
-    if (style == 0)
+    if (accentCell)
     {
-        if (darkFill != nullptr)     sd::ui::addHexagon(*darkFill, centre.x, centre.y, radius);
-        if (lightOutline != nullptr) sd::ui::addHexagon(*lightOutline, centre.x, centre.y, radius);
-    }
-    else if (style == 1)
-    {
-        if (lightFill != nullptr)   sd::ui::addHexagon(*lightFill, centre.x, centre.y, radius);
-        if (darkOutline != nullptr) sd::ui::addHexagon(*darkOutline, centre.x, centre.y, radius);
+        if (accentFill != nullptr) sd::ui::addHexagon(*accentFill, centre.x, centre.y, radius);
     }
     else
     {
-        if (subFill != nullptr)      sd::ui::addHexagon(*subFill, centre.x, centre.y, radius);
-        if (lightOutline != nullptr) sd::ui::addHexagon(*lightOutline, centre.x, centre.y, radius);
+        if (lightFill != nullptr)  sd::ui::addHexagon(*lightFill, centre.x, centre.y, radius);
     }
+    if (lightOutline != nullptr)   sd::ui::addHexagon(*lightOutline, centre.x, centre.y, radius);
+    if (accentInner != nullptr && radius > innerGap + 1.0f)
+        sd::ui::addHexagon(*accentInner, centre.x, centre.y, radius - innerGap);
 }
 
 } // namespace decor
@@ -76,7 +76,9 @@ public:
         setColour(juce::PopupMenu::backgroundColourId, sd::ui::kPalette.baseBg);
         setColour(juce::PopupMenu::textColourId, sd::ui::kPalette.textMain);
         setColour(juce::PopupMenu::highlightedBackgroundColourId, sd::ui::kPalette.mainAccent);
-        setColour(juce::PopupMenu::highlightedTextColourId, sd::ui::kPalette.textInverted);
+        // Priority 19: text on the mainAccent highlight is textMain,
+        // not white (white on #FF8C00 is only 2.33:1).
+        setColour(juce::PopupMenu::highlightedTextColourId, sd::ui::kPalette.textMain);
     }
 
     // Base design size is 960x600. All heights passed to the font getters below
@@ -152,13 +154,17 @@ public:
     juce::Font getComboBoxFont(juce::ComboBox& cb) override
     {
         // cb.getHeight() is a physical pixel height, so the physical
-        // getter is used (the 14 px cap is scaled explicitly).
-        return monoFontPhysical(juce::jlimit(10.0f, 14.0f * uiScale,
+        // getter is used (the 14 px cap is scaled explicitly). The
+        // lower bound is the shared 10.5 px floor (priority 4).
+        return monoFontPhysical(juce::jlimit(10.5f, 14.0f * uiScale,
                                              static_cast<float>(cb.getHeight()) * 0.68f));
     }
 
     juce::Font getPopupMenuFont() override
     {
+        // monoFont() applies the UI scale, so the popup font tracks
+        // the window size; the 10.5 px floor in monoFontOptions()
+        // bounds it below (priority 17).
         return monoFont(13.0f);
     }
 
@@ -174,11 +180,15 @@ public:
         const bool bipolar = static_cast<bool>(slider.getProperties().getWithDefault("bipolar", false));
         const float center = juce::jlimit(0.0f, 1.0f,
             static_cast<float>(static_cast<double>(slider.getProperties().getWithDefault("bipolarCenter", 0.5))));
+        // Priority 15: snap the knob centre in physical pixels at the
+        // display scale (same clamp as the sidebar image cache).
+        const float renderScale = juce::jlimit(1.0f, 4.0f,
+            juce::Component::getApproximateScaleFactorForComponent(&slider));
 
         sd::ui::drawKnob(g, juce::Rectangle<float>(static_cast<float>(x), static_cast<float>(y),
                                                   static_cast<float>(width), static_cast<float>(height)),
                          sliderPos, slider.isMouseOverOrDragging(), slider.isMouseButtonDown(),
-                         slider.isEnabled() && !moduleBypassed, bipolar, center);
+                         slider.isEnabled() && !moduleBypassed, bipolar, center, renderScale);
     }
 
     void drawButtonBackground(juce::Graphics& g, juce::Button& button,
@@ -222,10 +232,16 @@ public:
 
         if (isDimmed)
         {
-            g.setColour(isOn ? p.subDecor : p.baseBg);
-            g.fillRoundedRectangle(bounds, rad);
+            // Priority 10: while the module is muted the button stays
+            // clickable (pre-setting), so ON/OFF must stay readable
+            // from the frame and text colour alone. Both states use a
+            // neutral borderLine fill; ON adds a mainAccent frame
+            // (kLineMid) and textMain text, OFF a borderLine frame
+            // and textDisabled text (see drawButtonText).
             g.setColour(p.borderLine);
-            g.drawRoundedRectangle(bounds, rad, sd::ui::kFrameLine * uiScale);
+            g.fillRoundedRectangle(bounds, rad);
+            g.setColour(isOn ? p.mainAccent : p.borderLine);
+            g.drawRoundedRectangle(bounds, rad, sd::ui::strokeWidth(sd::ui::kLineMid, uiScale));
             return;
         }
 
@@ -264,32 +280,67 @@ public:
             g.setColour(border);
             g.drawRoundedRectangle(bounds, rad, sd::ui::kFrameLine * uiScale);
         }
+
+        // Priority 24: single-action buttons (no state, marked with
+        // the "singleAction" property) carry a filled triangle in
+        // the top-right corner so they read as momentary actions,
+        // distinct from state toggles. The marker sits inside the
+        // corner, clear of the centred text.
+        if (static_cast<bool>(button.getProperties().getWithDefault("singleAction", false)))
+        {
+            const float inset = 1.5f * uiScale;
+            const float leg = 7.5f * uiScale;
+            juce::Path marker;
+            marker.addTriangle(bounds.getRight() - inset - leg, bounds.getY() + inset,
+                               bounds.getRight() - inset, bounds.getY() + inset,
+                               bounds.getRight() - inset, bounds.getY() + inset + leg);
+            g.setColour(p.mainAccent);
+            g.fillPath(marker);
+        }
     }
 
     void drawButtonText(juce::Graphics& g, juce::TextButton& button,
-                        bool, bool) override
+                        bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override
     {
         const auto& p = getCurrentPalette();
         const bool isOn       = button.getToggleState();
         const bool onSidebar  = static_cast<bool>(button.getProperties().getWithDefault("onSidebar", false));
         const bool isBlackKey = static_cast<bool>(button.getProperties().getWithDefault("pianoBlackKey", false));
         const bool isDimmed   = static_cast<bool>(button.getProperties().getWithDefault("moduleBypassed", false));
+        const bool isDark     = static_cast<bool>(button.getProperties().getWithDefault("darkStyle", false));
 
+        // Priority 19: text on orange fills (sidebarBg / mainAccent)
+        // is textMain; white text stays only on the dark
+        // headerBandBg / textMain fills. Dimmed (muted-module)
+        // buttons follow priority 10: ON = textMain, OFF =
+        // textDisabled, matching the frame colours above.
         if (onSidebar)
-            g.setColour(isOn ? p.sidebarBg : p.textInverted);
+        {
+            // ON fill is textInverted; OFF fill is sidebarBg, or
+            // headerBandBg while highlighted.
+            g.setColour((!isOn && shouldDrawButtonAsHighlighted) ? p.textInverted : p.textMain);
+        }
         else if (isDimmed)
             g.setColour(isOn ? p.textMain : p.textDisabled);
         else if (isBlackKey)
-            g.setColour(p.textInverted);
+        {
+            // ON fill is darkened mainAccent (headerBandBg while
+            // down); OFF fill is textMain (headerBandBg while
+            // highlighted). Only the ON, not-down state sits on
+            // orange.
+            g.setColour((isOn && !shouldDrawButtonAsDown) ? p.textMain : p.textInverted);
+        }
         else if (!button.isEnabled())
             g.setColour(p.textDisabled);
         else
-            g.setColour(isOn ? p.textInverted : p.textMain);
+            // ON fill is mainAccent (textMain for darkStyle buttons).
+            g.setColour(isOn ? (isDark ? p.textInverted : p.textMain) : p.textMain);
 
         // Font size cap: tall buttons (piano black keys) must not grow the
         // text until it ellipsizes. fs is derived from the physical button
-        // height, so the physical getter is used (no extra UI scale).
-        const float fs = juce::jlimit(10.0f, 14.0f * uiScale,
+        // height, so the physical getter is used (no extra UI scale). The
+        // lower bound is the shared 10.5 px floor (priority 4).
+        const float fs = juce::jlimit(10.5f, 14.0f * uiScale,
                                       static_cast<float>(button.getHeight()) * 0.52f);
         g.setFont(monoFontPhysical(fs));
         g.drawFittedText(button.getButtonText(), button.getLocalBounds().reduced(2, 0), juce::Justification::centred, 1, 0.65f);
@@ -316,18 +367,28 @@ public:
     }
 
 private:
+    // Priority 4: no hand-drawn text renders below 10.5 px. The
+    // floor sits in these two builders so every getter (base-size,
+    // physical, label and popup paths) inherits it; the scaling
+    // convention itself is unchanged (base getters still apply the
+    // UI scale exactly once, physical getters still do not).
+    // Callers that render into a render-scaled image pass a
+    // render-scale-aware size (10.5 px times the render scale) so
+    // the displayed size also stays at or above the floor.
     juce::FontOptions displayFontOptions(float height) const
     {
+        const float floored = juce::jmax(10.5f, height);
         if (displayTypeface != nullptr)
-            return juce::FontOptions(displayTypeface).withHeight(height);
-        return juce::FontOptions(height, juce::Font::bold);
+            return juce::FontOptions(displayTypeface).withHeight(floored);
+        return juce::FontOptions(floored, juce::Font::bold);
     }
 
     juce::FontOptions monoFontOptions(float height) const
     {
+        const float floored = juce::jmax(10.5f, height);
         if (monoTypeface != nullptr)
-            return juce::FontOptions(monoTypeface).withHeight(height);
-        return juce::FontOptions(height, juce::Font::plain);
+            return juce::FontOptions(monoTypeface).withHeight(floored);
+        return juce::FontOptions(floored, juce::Font::plain);
     }
 
     juce::Typeface::Ptr displayTypeface;

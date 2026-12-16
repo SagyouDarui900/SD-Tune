@@ -19,6 +19,10 @@
 //    hierarchy below (base widths at scale 1), multiplied by sc.
 //  - Axis-aligned line centres are pixel-snapped with snapForWidth(),
 //    which picks the snap parity from the actual scaled width.
+//  - The knob centre is snapped to a physical pixel centre with
+//    snapCentreScaled() when the caller passes its render scale to
+//    drawKnob(), so the dot ring and pointer stay symmetric at
+//    non-integer display scales.
 //  - Continuous polylines are built as one juce::Path and stroked with
 //    mitered joins and butt caps. This is deliberate: the sharp
 //    45-degree joins of the circuit frames and gussets are part of the
@@ -155,6 +159,21 @@ inline float snapForWidthScaled(float v, float scaledWidth, float renderScale) n
     return snapped / renderScale;
 }
 
+// Centre snap for radially symmetric drawing (the knob centre): the
+// centre goes on a physical pixel centre, so geometry mirrored about
+// the centre (dot ticks, arcs, pointer) rasterises symmetrically even
+// at non-integer display scales. This is snapForWidthScaled() with a
+// 1-physical-pixel width, which selects the pixel-centre (odd) parity
+// in physical space. renderScale <= 0 falls back to the logical
+// snapOdd() used before physical snapping existed.
+inline float snapCentreScaled(float v, float renderScale) noexcept
+{
+    if (!(renderScale > 0.0f))
+        return snapOdd(v);
+
+    return snapForWidthScaled(v, 1.0f / renderScale, renderScale);
+}
+
 // Suppress a negative zero in one-decimal readouts ("-0.0 dB" -> "+0.0 dB").
 inline float zeroRounded(float v) noexcept { return std::abs(v) < 0.05f ? 0.0f : v; }
 
@@ -238,7 +257,10 @@ inline void addRosette7(juce::Path& fillPath, juce::Path& strokePath,
 // and an optional inner second frame (double frame). innerGap and
 // innerW are scaled values supplied by the caller (innerGap is the
 // radial inset of the inner frame, typically 3.0f * sc; innerW is its
-// stroke width, typically kLineSub * sc).
+// stroke width, typically kLineSub * sc). Rosette cells should be
+// drawn through drawHoneycombCellStandard() below so the colour policy
+// stays identical across plug-ins; this raw form remains for cells
+// that genuinely need other colours.
 inline void drawHoneycombCell(juce::Graphics& g, float cx, float cy, float r,
                               juce::Colour fill, juce::Colour outline, float outlineW,
                               bool doubleFrame = false, juce::Colour innerOutline = {},
@@ -254,6 +276,21 @@ inline void drawHoneycombCell(juce::Graphics& g, float cx, float cy, float r,
         g.setColour(innerOutline);
         g.strokePath(hexagonPath(cx, cy, r - innerGap), decorStroke(innerW));
     }
+}
+
+// Standard rosette cell colours (shared policy, no dark fills):
+// accent cells are filled subDecor, every other cell is filled
+// textInverted (white); the outline is textInverted and the inner
+// second frame is mainAccent in both cases. Callers only choose which
+// cells are accent cells and supply the scaled widths.
+inline void drawHoneycombCellStandard(juce::Graphics& g, float cx, float cy, float r,
+                                      bool accentCell, float outlineW,
+                                      float innerGap = 3.0f, float innerW = kLineSub)
+{
+    drawHoneycombCell(g, cx, cy, r,
+                      accentCell ? kPalette.subDecor : kPalette.textInverted,
+                      kPalette.textInverted, outlineW,
+                      true, kPalette.mainAccent, innerGap, innerW);
 }
 
 // ---------------------------------------------------------------------------
@@ -572,16 +609,35 @@ inline constexpr float kKnobPointerWidth    = 1.6f;  // x unit
 inline constexpr float kKnobPointerInset    = 1.5f;  // pointer ends at ir - 1.5 * unit
 inline constexpr float kKnobLitThreshold    = 0.01f; // dot lit tolerance (radians unipolar, position bipolar)
 inline constexpr float kKnobArcThreshold    = 0.005f; // min |pos - origin| to draw the value arc
+// Bipolar centre marker: a radial tick at the bipolarCenter angle,
+// running from just outside the arc (arc radius + 1.8 * unit; the arc
+// outer edge is at +1.4 * unit) to just beyond the dot ring (dot ring
+// radius + 2.6 * unit; the dots end at +1.5 * unit). A tick is used
+// instead of an enlarged dot because bipolarCenter need not sit on
+// the 9-dot grid (e.g. 0.667): the tick marks the exact angle without
+// overlapping the neighbouring dot or reading as a lit dot.
+inline constexpr float kKnobBipolarMarkerInnerOffset = 1.8f; // x unit, from arc radius
+inline constexpr float kKnobBipolarMarkerOuterOffset = 2.6f; // x unit, beyond dot ring
+inline constexpr float kKnobBipolarMarkerWidth       = 1.8f; // x unit
 
 // Draws the knob inside bounds. sliderPosProportional is the normalised
 // value (0..1). isMouseOver / isMouseDown drive the centre-cap accent
 // (pass Slider::isMouseOverOrDragging() split, or isMouseOver() /
 // isMouseButtonDown()). For bipolar knobs the dots and value arc light
 // from bipolarCenter (normalised position of the zero value, default
-// 0.5) instead of the left end.
+// 0.5) instead of the left end, and a tick marks the bipolarCenter
+// angle as the zero reference. renderScale is the display scale
+// factor the graphics will be rasterised at (e.g. from
+// Component::getApproximateScaleFactorForComponent, clamped the same
+// way the caller clamps it elsewhere); the centre is snapped to a
+// physical pixel centre at that scale so the dot ring, arcs and
+// pointer stay symmetric about the physical centre. The default 0
+// keeps the former logical snapOdd() centre, so callers that do not
+// pass a scale yet draw exactly as before.
 inline void drawKnob(juce::Graphics& g, juce::Rectangle<float> bounds,
                      float sliderPosProportional, bool isMouseOver, bool isMouseDown,
-                     bool enabled = true, bool bipolar = false, float bipolarCenter = 0.5f)
+                     bool enabled = true, bool bipolar = false, float bipolarCenter = 0.5f,
+                     float renderScale = 0.0f)
 {
     const auto& p = kPalette;
     const float w = bounds.getWidth();
@@ -590,8 +646,12 @@ inline void drawKnob(juce::Graphics& g, juce::Rectangle<float> bounds,
 
     // Snap the centre to a pixel centre on both axes so the arcs and
     // dot ring rasterise symmetrically instead of straddling pixels.
-    const float cx = snapOdd(bounds.getCentreX());
-    const float cy = snapOdd(bounds.getCentreY());
+    // With a render scale the snap happens in physical pixel space
+    // (snapCentreScaled); without one it is the logical snapOdd().
+    // Every radial element below is positioned from (cx, cy), so the
+    // dot ring and pointer inherit the physical centre symmetry.
+    const float cx = snapCentreScaled(bounds.getCentreX(), renderScale);
+    const float cy = snapCentreScaled(bounds.getCentreY(), renderScale);
 
     const float r = minDim * kKnobArcRadiusFactor;
     const float unit = minDim / kKnobUnitDivisor;
@@ -644,6 +704,25 @@ inline void drawKnob(juce::Graphics& g, juce::Rectangle<float> bounds,
         valArc.addCentredArc(cx, cy, r, r, 0.0f, fromAngle, toAngle, true);
         g.setColour(enabled ? p.mainAccent : p.borderLine);
         g.strokePath(valArc, decorStroke(kKnobArcWidth * unit));
+    }
+
+    // Bipolar centre marker: a radial tick at the bipolarCenter angle
+    // (midAngle), drawn over the dot ring so the zero position stays
+    // readable at any value. textMain keeps it distinct from lit
+    // (mainAccent) and unlit (borderLine) dots; the lit logic above
+    // is unchanged. Drawn as a one-segment path so it gets the same
+    // butt caps as the arcs.
+    if (bipolar)
+    {
+        const float sinMid = std::sin(midAngle);
+        const float cosMid = std::cos(midAngle);
+        const float rIn  = r + kKnobBipolarMarkerInnerOffset * unit;
+        const float rOut = dotR + kKnobBipolarMarkerOuterOffset * unit;
+        juce::Path marker;
+        marker.startNewSubPath(cx + sinMid * rIn, cy - cosMid * rIn);
+        marker.lineTo(cx + sinMid * rOut, cy - cosMid * rOut);
+        g.setColour(enabled ? p.textMain : p.borderLine);
+        g.strokePath(marker, decorStroke(kKnobBipolarMarkerWidth * unit));
     }
 
     // Opaque centre cap with pivot dot and pointer.
