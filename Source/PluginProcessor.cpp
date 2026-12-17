@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace
 {
@@ -286,6 +287,12 @@ void SDTuneAudioProcessor::rebuildChordMask() noexcept
     }
 }
 
+void SDTuneAudioProcessor::consumeMidiMessages(juce::MidiBuffer& midiMessages) noexcept
+{
+    for (const auto metadata : midiMessages)
+        handleMidiMessage(metadata.getMessage());
+}
+
 void SDTuneAudioProcessor::handleMidiMessage(const juce::MidiMessage& msg) noexcept
 {
     if (msg.isAllNotesOff() || msg.isAllSoundOff())
@@ -343,32 +350,8 @@ void SDTuneAudioProcessor::handleMidiMessage(const juce::MidiMessage& msg) noexc
     }
 }
 
-void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
+void SDTuneAudioProcessor::updateSmoothedTargets(bool skipToTarget, int numSamples) noexcept
 {
-    juce::ScopedNoDenormals noDenormals;
-
-    const int numSamples        = buffer.getNumSamples();
-    const int numInputChannels  = getTotalNumInputChannels();
-    const int numOutputChannels = getTotalNumOutputChannels();
-
-    // Process MIDI events cleanly even if buffer is empty
-    if (numSamples == 0)
-    {
-        for (const auto metadata : midiMessages)
-            handleMidiMessage(metadata.getMessage());
-        return;
-    }
-
-    if (numOutputChannels < 2 || numInputChannels < 1)
-    {
-        buffer.clear();
-        return;
-    }
-
-    if (numInputChannels == 1)
-        buffer.copyFrom(1, 0, buffer, 0, 0, numSamples);
-
-    // Update smoothed targets once per block
     tuneSpeedSmooth.setTargetValue(tuneSpeedParam->load());
     nuanceSmooth.setTargetValue(nuanceParam->load());
     amountSmooth.setTargetValue(amountParam->load());
@@ -384,6 +367,67 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     t2PanSmooth.setTargetValue(t2PanParam->load());
     t2FineSmooth.setTargetValue(t2FineParam->load());
     t2ShiftSmooth.setTargetValue(t2ShiftParam->load());
+
+    if (skipToTarget)
+    {
+        tuneSpeedSmooth.skip(numSamples);
+        nuanceSmooth.skip(numSamples);
+        amountSmooth.skip(numSamples);
+        masterGainSmooth.skip(numSamples);
+        bypGainSmooth.skip(numSamples);
+        bypPanSmooth.skip(numSamples);
+        t1GainSmooth.skip(numSamples);
+        t1PanSmooth.skip(numSamples);
+        t1FineSmooth.skip(numSamples);
+        t1ShiftSmooth.skip(numSamples);
+        t2GainSmooth.skip(numSamples);
+        t2PanSmooth.skip(numSamples);
+        t2FineSmooth.skip(numSamples);
+        t2ShiftSmooth.skip(numSamples);
+    }
+}
+
+void SDTuneAudioProcessor::updateIdleSilenceCounter(bool isPlaying, float inAbs, float outAbs) noexcept
+{
+    constexpr float kIdleSilenceAmp = 3.16227766e-5f; // -90.0 dBFS
+    if (!isPlaying && inAbs <= kIdleSilenceAmp && outAbs <= kIdleSilenceAmp)
+    {
+        if (silentSampleCounter < silentThresholdSamples)
+            ++silentSampleCounter;
+    }
+    else
+    {
+        silentSampleCounter = 0;
+    }
+}
+
+void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
+{
+    juce::ScopedNoDenormals noDenormals;
+
+    const int numSamples        = buffer.getNumSamples();
+    const int numInputChannels  = getTotalNumInputChannels();
+    const int numOutputChannels = getTotalNumOutputChannels();
+
+    // Process MIDI events cleanly even if buffer is empty
+    if (numSamples == 0)
+    {
+        consumeMidiMessages(midiMessages);
+        return;
+    }
+
+    if (numOutputChannels < 2 || numInputChannels < 1)
+    {
+        consumeMidiMessages(midiMessages);
+        buffer.clear();
+        return;
+    }
+
+    if (numInputChannels == 1)
+        buffer.copyFrom(1, 0, buffer, 0, 0, numSamples);
+
+    // Update smoothed targets once per block
+    updateSmoothedTargets(false, numSamples);
 
     // Immediate & boolean parameter reads (no smoothing on calib, t1_trans, t2_trans)
     const float calibHz  = std::clamp(calibImmediateParam->load(), 430.0f, 450.0f);
@@ -412,7 +456,6 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     auto midiIt  = midiMessages.cbegin();
     auto midiEnd = midiMessages.cend();
 
-    constexpr float kIdleSilenceAmp = 3.16227766e-5f; // -90.0 dBFS
 
     const auto& bpfRing = pitchDetector.getBpfRing();
     sdtune::PitchPacket latestPkt = getLatestTelemetryPacket();
@@ -609,15 +652,7 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         // Idle silence counter (< -90 dBFS while stopped for 1.0 s)
         const float inAbs  = std::max(std::abs(rawInL), std::abs(rawInR));
         const float outAbs = std::max(std::abs(mixL),   std::abs(mixR));
-        if (!isPlaying && inAbs <= kIdleSilenceAmp && outAbs <= kIdleSilenceAmp)
-        {
-            if (silentSampleCounter < silentThresholdSamples)
-                ++silentSampleCounter;
-        }
-        else
-        {
-            silentSampleCounter = 0;
-        }
+        updateIdleSilenceCounter(isPlaying, inAbs, outAbs);
     }
 
     // Consume any remaining trailing MIDI events past last sample
@@ -663,13 +698,13 @@ void SDTuneAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer
 
     if (numSamples == 0)
     {
-        for (const auto metadata : midiMessages)
-            handleMidiMessage(metadata.getMessage());
+        consumeMidiMessages(midiMessages);
         return;
     }
 
     if (numOutputChannels < 2 || numInputChannels < 1)
     {
+        consumeMidiMessages(midiMessages);
         buffer.clear();
         return;
     }
@@ -690,34 +725,7 @@ void SDTuneAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer
 
     // Keep the smoothed parameters tracking their targets so unbypass
     // does not ramp from stale pre-bypass values.
-    tuneSpeedSmooth.setTargetValue(tuneSpeedParam->load());
-    nuanceSmooth.setTargetValue(nuanceParam->load());
-    amountSmooth.setTargetValue(amountParam->load());
-    masterGainSmooth.setTargetValue(std::pow(10.0f, masterVolParam->load() * 0.05f));
-    bypGainSmooth.setTargetValue(levelDbToLinear(bypLevelParam->load()));
-    bypPanSmooth.setTargetValue(bypPanParam->load());
-    t1GainSmooth.setTargetValue(levelDbToLinear(t1LevelParam->load()));
-    t1PanSmooth.setTargetValue(t1PanParam->load());
-    t1FineSmooth.setTargetValue(t1FineParam->load());
-    t1ShiftSmooth.setTargetValue(t1ShiftParam->load());
-    t2GainSmooth.setTargetValue(levelDbToLinear(t2LevelParam->load()));
-    t2PanSmooth.setTargetValue(t2PanParam->load());
-    t2FineSmooth.setTargetValue(t2FineParam->load());
-    t2ShiftSmooth.setTargetValue(t2ShiftParam->load());
-    tuneSpeedSmooth.skip(numSamples);
-    nuanceSmooth.skip(numSamples);
-    amountSmooth.skip(numSamples);
-    masterGainSmooth.skip(numSamples);
-    bypGainSmooth.skip(numSamples);
-    bypPanSmooth.skip(numSamples);
-    t1GainSmooth.skip(numSamples);
-    t1PanSmooth.skip(numSamples);
-    t1FineSmooth.skip(numSamples);
-    t1ShiftSmooth.skip(numSamples);
-    t2GainSmooth.skip(numSamples);
-    t2PanSmooth.skip(numSamples);
-    t2FineSmooth.skip(numSamples);
-    t2ShiftSmooth.skip(numSamples);
+    updateSmoothedTargets(true, numSamples);
 
     bool isPlaying = false;
     if (auto* ph = getPlayHead())
@@ -735,7 +743,6 @@ void SDTuneAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer
     auto midiIt  = midiMessages.cbegin();
     auto midiEnd = midiMessages.cend();
 
-    constexpr float kIdleSilenceAmp = 3.16227766e-5f; // -90.0 dBFS
 
     for (int i = 0; i < numSamples; ++i)
     {
@@ -780,15 +787,7 @@ void SDTuneAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer
         // output below -90 dBFS while stopped for 1.0 s)
         const float inAbs  = std::max(std::abs(rawInL), std::abs(rawInR));
         const float outAbs = std::max(std::abs(chL[i]), std::abs(chR[i]));
-        if (!isPlaying && inAbs <= kIdleSilenceAmp && outAbs <= kIdleSilenceAmp)
-        {
-            if (silentSampleCounter < silentThresholdSamples)
-                ++silentSampleCounter;
-        }
-        else
-        {
-            silentSampleCounter = 0;
-        }
+        updateIdleSilenceCounter(isPlaying, inAbs, outAbs);
     }
 
     while (midiIt != midiEnd)
@@ -797,8 +796,13 @@ void SDTuneAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer
         ++midiIt;
     }
 
-    // Telemetry: report unvoiced while bypassed so the UI does not
-    // keep showing the pre-bypass pitch.
+    // Telemetry: clear every field while bypassed so no pre-bypass
+    // pitch value survives in the packet (the UI gates on voiced, but
+    // the packet itself stays consistent for tests and future use).
+    teleInMidiAtomic.store(0.0f, std::memory_order_relaxed);
+    teleTargetMidiAtomic.store(0.0f, std::memory_order_relaxed);
+    teleCorrectedMidiAtomic.store(0.0f, std::memory_order_relaxed);
+    teleDetuneCentsAtomic.store(0.0f, std::memory_order_relaxed);
     teleVoicedAtomic.store(0, std::memory_order_relaxed);
     teleTuneModeAtomic.store(0, std::memory_order_relaxed);
 
@@ -928,6 +932,7 @@ void SDTuneAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
     if (xml != nullptr)
     {
         xml->setAttribute("currentProgram", currentProgramAtomic.load(std::memory_order_relaxed));
+        xml->setAttribute("schemaVersion", 1);
         copyXmlToBinary(*xml, destData);
     }
 }
@@ -943,6 +948,39 @@ void SDTuneAudioProcessor::setStateInformation(const void* data, int sizeInBytes
         currentProgramAtomic.store(progIdx, std::memory_order_relaxed);
 
         apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
+
+        // Repair the restored state: replaceState leaves parameters
+        // that are missing from the XML at whatever value this instance
+        // currently holds, which is only the declared default on a
+        // fresh instance. Reset any missing or non-finite parameter to
+        // its declared default so an older session loaded into a reused
+        // instance cannot leak stale values into parameters it predates.
+        {
+            std::vector<juce::String> presentIds;
+            std::vector<juce::String> invalidIds;
+            for (auto child : apvts.state)
+            {
+                if (!child.hasType("PARAM"))
+                    continue;
+                const auto id = child.getProperty("id").toString();
+                const double value = static_cast<double>(child.getProperty("value", 0.0));
+                presentIds.push_back(id);
+                if (!std::isfinite(value))
+                    invalidIds.push_back(id);
+            }
+
+            for (auto* param : getParameters())
+            {
+                auto* ranged = dynamic_cast<juce::RangedAudioParameter*>(param);
+                if (ranged == nullptr)
+                    continue;
+                const auto id = ranged->getParameterID();
+                const bool present = std::find(presentIds.begin(), presentIds.end(), id) != presentIds.end();
+                const bool invalid = std::find(invalidIds.begin(), invalidIds.end(), id) != invalidIds.end();
+                if (!present || invalid)
+                    ranged->setValueNotifyingHost(ranged->getDefaultValue());
+            }
+        }
 
         // A/B slot state belongs to the previous session; reset it so the
         // A/B button cannot switch back to a stale state after loading.

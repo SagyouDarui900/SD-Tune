@@ -371,9 +371,12 @@ private:
     bool              isSilentIdle = false;
     std::atomic<bool> paramsDirty { false };
 
-    // L7: true while a preset-toggle reset is already queued via callAsync,
-    // so knob drags cannot flood the message queue with identical lambdas.
-    std::atomic<bool> presetToggleAsyncPending { false };
+    // Set by parameterChanged() (which can run on the audio thread) when a
+    // parameter edit invalidates the preset highlight; timerCallback()
+    // clears the highlight on the message thread. Poll-only, like
+    // paramsDirty: no callAsync, no allocation, no lock on the audio
+    // thread, and knob drags collapse into a single flag.
+    std::atomic<bool> presetToggleDirty { false };
 
     // L6: cached sidebar readout strings, rebuilt only when the displayed
     // value changes (see getDetectedPitchReadoutCached /
@@ -385,7 +388,7 @@ private:
     int cachedDetectedCents = 0;
     int cachedTargetVoiced = -1;
     int cachedTargetNote = 0;
-    int cachedTargetCalibHz = -1;
+    int cachedTargetCalibHz = -1; // calib in 0.1 Hz units (cache key)
 
     // L5: cached static sidebar image (decor, titles, labels, divider).
     // Only the pitch readouts and the status badge are drawn per repaint.

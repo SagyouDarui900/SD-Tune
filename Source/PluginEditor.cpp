@@ -275,6 +275,7 @@ SDTuneAudioProcessorEditor::~SDTuneAudioProcessorEditor()
         b.removeMouseListener(this);
     for (auto* b : { &tuneScaleButton, &tuneMidiButton, &tuneChordButton, &t1PresvButton, &t2PresvButton })
         b->removeMouseListener(this);
+    abBtn.removeMouseListener(this);
 
     auto& apvts = audioProcessor.getAPVTS();
     for (const auto* id : sdtune::kAllParamIds)
@@ -552,24 +553,12 @@ void SDTuneAudioProcessorEditor::parameterChanged(const juce::String& parameterI
 
     if (!isApplyingPreset.load(std::memory_order_acquire) && parameterID != "calib")
     {
-        // L7: queue at most one preset-toggle reset; knob drags fire
-        // parameterChanged many times with the same effect.
-        if (!presetToggleAsyncPending.exchange(true, std::memory_order_acq_rel))
-        {
-            juce::MessageManager::callAsync([safeThis = juce::Component::SafePointer<SDTuneAudioProcessorEditor>(this)]
-            {
-                if (safeThis != nullptr)
-                {
-                    safeThis->presetToggleAsyncPending.store(false, std::memory_order_release);
-                    if (safeThis->lastPresetIdx != -1)
-                    {
-                        safeThis->lastPresetIdx = -1;
-                        for (int k = 0; k < sdtune::kNumFactoryPresets; ++k)
-                            safeThis->presetButtons[static_cast<size_t>(k)].setToggleState(false, juce::dontSendNotification);
-                    }
-                }
-            });
-        }
+        // Poll-only preset-highlight reset: parameterChanged can run on
+        // the audio thread, so it only raises a flag here. timerCallback
+        // (message thread, checked before the silence early-return)
+        // clears the highlight. Knob drags fire parameterChanged many
+        // times; the flag collapses them into one reset.
+        presetToggleDirty.store(true, std::memory_order_release);
     }
 
     // No callAsync wake-up here: parameterChanged can run on the audio
@@ -604,16 +593,19 @@ const juce::String& SDTuneAudioProcessorEditor::getTargetNoteReadoutCached()
     const auto& pkt = lastTelePacket;
     const bool showValue = (pkt.voiced != 0 && pkt.pitchTargetMidi > 0.0f);
     const int targetNote = showValue ? juce::roundToInt(pkt.pitchTargetMidi) : 0;
-    const int calibInt = juce::roundToInt(lastCalibHz);
+    // Cache key at the parameter's 0.1 Hz resolution: keying on the
+    // rounded integer left the displayed Hz up to ~1 Hz stale within
+    // one integer band.
+    const int calibTenths = juce::roundToInt(lastCalibHz * 10.0f);
 
     // The displayed text is a pure function of (voiced, targetNote, calibHz).
     if (static_cast<int>(pkt.voiced) != cachedTargetVoiced
-        || targetNote != cachedTargetNote || calibInt != cachedTargetCalibHz)
+        || targetNote != cachedTargetNote || calibTenths != cachedTargetCalibHz)
     {
         cachedTargetNoteStr = formatTargetNoteReadout(pkt, lastCalibHz);
         cachedTargetVoiced = static_cast<int>(pkt.voiced);
         cachedTargetNote = targetNote;
-        cachedTargetCalibHz = calibInt;
+        cachedTargetCalibHz = calibTenths;
     }
     return cachedTargetNoteStr;
 }
@@ -699,12 +691,26 @@ void SDTuneAudioProcessorEditor::timerCallback()
     const int curProg = audioProcessor.getCurrentProgram();
     if (curProg != lastObservedProgram)
     {
+        // A host program change is the newest event in this tick, so a
+        // preset-highlight reset requested before it is stale and must
+        // not clear the freshly applied preset's highlight.
+        presetToggleDirty.exchange(false, std::memory_order_acq_rel);
         lastObservedProgram = curProg;
         lastPresetIdx = curProg;
         for (int k = 0; k < sdtune::kNumFactoryPresets; ++k)
             presetButtons[static_cast<size_t>(k)].setToggleState(k == curProg, juce::dontSendNotification);
         // Host-driven program change also resets the scale mask (chromatic)
         refreshScaleNameFromMask();
+    }
+
+    // Preset-highlight reset requested by parameterChanged() (audio
+    // thread safe flag; handled here on the message thread, before the
+    // silence early-return below so it also runs at the 10 Hz idle rate).
+    if (presetToggleDirty.exchange(false, std::memory_order_acq_rel) && lastPresetIdx != -1)
+    {
+        lastPresetIdx = -1;
+        for (int k = 0; k < sdtune::kNumFactoryPresets; ++k)
+            presetButtons[static_cast<size_t>(k)].setToggleState(false, juce::dontSendNotification);
     }
 
     if (paramsDirty.exchange(false, std::memory_order_acq_rel))
@@ -1535,11 +1541,10 @@ void SDTuneAudioProcessorEditor::resized()
     const float scale  = juce::jmin(scaleX, scaleY);
     lookAndFeel.setUiScale(scale);
 
-    // Decor path coordinates are snapped for the sidebar image's render
-    // scale (same formula as ensureSidebarStaticImage()).
-    const float renderScale = juce::jlimit(1.0f, 4.0f,
-        juce::Component::getApproximateScaleFactorForComponent(this));
-    rebuildSidebarDecorPath(renderScale);
+    // The sidebar decor path is rebuilt inside
+    // ensureSidebarStaticImage() (called from paint() before the path
+    // is drawn) whenever the cached size or render scale changes, so
+    // resized() does not rebuild it here as well.
     rebuildDeckDecorPath();
 
     const int sidebarW = juce::roundToInt(static_cast<float>(kSidebarW) * scaleX);

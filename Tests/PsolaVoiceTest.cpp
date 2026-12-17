@@ -459,6 +459,139 @@ void testEpochResetContinuity()
 
     std::cout << "  [OK] Initial EPOCH & centralized reset continuity passed\n";
 }
+
+// Extreme formant shift at low pitch, 48 kHz: H * alphaFmt (738 * 2.0 =
+// 1476) exceeds the safe half-width (latency 768 - 4 = 764), which used
+// to invert the epoch search window and pin every grain to nRef --
+// generally not an epoch mark -- so grains lost epoch alignment. With a
+// pitch shift on top (Tout != T0), misaligned grains interfere with a
+// slowly varying phase, which shows up as amplitude wobble and lost
+// periodicity at the output period; epoch-aligned grains stay steady.
+void testExtremeFormantLowPitch48k()
+{
+    const double sr = 48000.0;
+    const double inFreqHz = 65.0;
+    const double shiftSemitones = -5.0;
+    const double outFreqHz = inFreqHz * std::pow(2.0, shiftSemitones / 12.0);
+    const int latency = static_cast<int>(std::round(sr * 0.016));
+    sdtune::DcBlocker dc;
+    sdtune::PitchDetector pd;
+    sdtune::PsolaVoice voice;
+
+    dc.prepare(sr);
+    pd.prepare(sr);
+    voice.prepare(sr, latency);
+
+    std::vector<float> inRingL(sdtune::PitchDetector::kInputRingSize, 0.0f);
+    std::vector<float> inRingR(sdtune::PitchDetector::kInputRingSize, 0.0f);
+
+    const int totalSamples = static_cast<int>(sr * 0.8);
+    const int measureStart = static_cast<int>(sr * 0.4);
+    std::vector<float> output;
+    output.reserve(static_cast<size_t>(totalSamples));
+
+    const float targetMidi = sdtune::TargetResolver::hzToMidi(static_cast<float>(inFreqHz), 440.0f)
+                           + static_cast<float>(shiftSemitones);
+    double phase = 0.0;
+    const double phaseInc = kTwoPi * inFreqHz / sr;
+    int unvoicedCnt = 99999;
+    const int resetThresh = static_cast<int>(std::round(sr * 0.050));
+    bool allFinite = true;
+
+    for (int64_t nWrite = 0; nWrite < totalSamples; ++nWrite)
+    {
+        float sL = static_cast<float>(0.55 * std::sin(phase)
+                                    + 0.25 * std::sin(2.0 * phase)
+                                    + 0.12 * std::sin(3.0 * phase)
+                                    + 0.05 * std::sin(4.0 * phase));
+        float sR = sL;
+        dc.processSample(sL, sR);
+
+        const size_t wSlot = static_cast<size_t>(nWrite & sdtune::PitchDetector::kInputRingMask);
+        inRingL[wSlot] = sL;
+        inRingR[wSlot] = sR;
+
+        pd.pushSample(0.5f * (sL + sR), nWrite);
+        const auto& pr = pd.getLastResult();
+
+        if (!pr.voiced) ++unvoicedCnt;
+        else            unvoicedCnt = 0;
+        const bool shouldReset = (unvoicedCnt >= resetThresh);
+
+        const int64_t nRef = nWrite - static_cast<int64_t>(latency);
+        float outL = 0.0f, outR = 0.0f;
+        voice.processSample(nRef, nWrite, pd.getBpfRing(), inRingL, inRingR,
+                            pr.f0Hz, pr.voiced, shouldReset,
+                            targetMidi, 440.0f, 12.0f, true,
+                            false, pr.voiced, outL, outR);
+
+        if (!std::isfinite(outL) || !std::isfinite(outR))
+            allFinite = false;
+        output.push_back(outL);
+
+        phase += phaseInc;
+        if (phase >= kTwoPi) phase -= kTwoPi;
+    }
+
+    CHECK(allFinite);
+
+    // RMS over the measure region.
+    double sumSq = 0.0;
+    int cnt = 0;
+    for (int i = measureStart; i < totalSamples; ++i)
+    {
+        sumSq += static_cast<double>(output[static_cast<size_t>(i)]) * output[static_cast<size_t>(i)];
+        ++cnt;
+    }
+    const double rmsDb = 20.0 * std::log10(std::max(std::sqrt(sumSq / std::max(1, cnt)), 1.0e-6));
+    CHECK(rmsDb > -15.0);
+
+    // Amplitude steadiness: RMS in one-output-period windows. Epoch
+    // misalignment makes overlapping grains alternately reinforce and
+    // cancel, so the windowed RMS wobbles; aligned grains keep it flat.
+    const int outPeriod = static_cast<int>(std::round(sr / outFreqHz));
+    std::vector<double> winRms;
+    for (int s = measureStart; s + outPeriod <= totalSamples; s += outPeriod)
+    {
+        double wSq = 0.0;
+        for (int i = s; i < s + outPeriod; ++i)
+            wSq += static_cast<double>(output[static_cast<size_t>(i)]) * output[static_cast<size_t>(i)];
+        winRms.push_back(std::sqrt(wSq / static_cast<double>(outPeriod)));
+    }
+    double meanRms = 0.0;
+    for (double v : winRms) meanRms += v;
+    meanRms /= std::max<size_t>(1, winRms.size());
+    double varRms = 0.0;
+    for (double v : winRms) varRms += (v - meanRms) * (v - meanRms);
+    varRms /= std::max<size_t>(1, winRms.size());
+    const double rmsCv = std::sqrt(varRms) / std::max(1.0e-12, meanRms);
+    CHECK(rmsCv < 0.20);
+
+    // Periodicity: best normalized autocorrelation near the output
+    // period (the true period is not an integer number of samples).
+    double periodicity = 0.0;
+    const int lagLo = static_cast<int>(std::round(static_cast<double>(outPeriod) * 0.95));
+    const int lagHi = static_cast<int>(std::round(static_cast<double>(outPeriod) * 1.05));
+    for (int lag = lagLo; lag <= lagHi; ++lag)
+    {
+        double num = 0.0, denA = 0.0, denB = 0.0;
+        for (int i = measureStart; i + lag < totalSamples; ++i)
+        {
+            const double a = output[static_cast<size_t>(i)];
+            const double b = output[static_cast<size_t>(i + lag)];
+            num += a * b;
+            denA += a * a;
+            denB += b * b;
+        }
+        periodicity = std::max(periodicity, num / std::max(1.0e-12, std::sqrt(denA * denB)));
+    }
+    // Epoch-aligned grains measure ~0.85 here; grains pinned to a
+    // non-epoch position collapse to ~0.05.
+    CHECK(periodicity > 0.70);
+
+    std::cout << "  [OK] Extreme formant 65 Hz -5 st @ 48 kHz: RMS=" << rmsDb
+              << " dBFS, rmsCv=" << rmsCv << ", periodicity=" << periodicity << "\n";
+}
 } // namespace
 
 int main()
@@ -470,6 +603,7 @@ int main()
     testSharedEpochUnmuteJoin();
     testSharedEpochLongMuteCatchUp();
     testEpochResetContinuity();
+    testExtremeFormantLowPitch48k();
     std::cout << "All PsolaVoiceTest checks PASSED.\n";
     return 0;
 }

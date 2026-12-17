@@ -134,7 +134,19 @@ private:
     void resetAllDsp() noexcept;
     void applyFactoryPreset(int index, bool withGestures);
     void handleMidiMessage(const juce::MidiMessage& msg) noexcept;
+    // Applies every event in the buffer to the MIDI state. Used on the
+    // early-return paths (empty block, unsupported bus layout) so note
+    // on/off state cannot desynchronize from the host.
+    void consumeMidiMessages(juce::MidiBuffer& midiMessages) noexcept;
     void rebuildChordMask() noexcept;
+    // Pushes the current parameter values into all smoothed targets.
+    // With skipToTarget the smoothers are also fast-forwarded by
+    // numSamples (host bypass: the values are not read per sample, and
+    // unbypassing must not ramp from stale pre-bypass values).
+    void updateSmoothedTargets(bool skipToTarget, int numSamples) noexcept;
+    // Idle-silence counter shared by processBlock/processBlockBypassed:
+    // counts up while stopped with input and output below -90 dBFS.
+    void updateIdleSilenceCounter(bool isPlaying, float inAbs, float outAbs) noexcept;
 
     static float levelDbToLinear(float db) noexcept
     {
@@ -216,11 +228,14 @@ private:
     float crossfadeStepPerSample      = 1.0f / 144.0f; // 3.0 ms @ 48 kHz
     bool  prevShouldResetPitchState   = true;
 
-    // Zero-allocation MIDI state
-    std::array<bool, 128>   activeNotes {};
-    std::array<uint8_t, 32> noteHistory {};
-    int                     noteHistoryCount = 0;
-    std::array<bool, 12>    midiChordMask {};
+    // Zero-allocation MIDI state. noteHistory is sized for all 128
+    // notes so holding more notes than the history could keep can never
+    // evict a still-held note and desynchronize hasMidiNote from
+    // activeNotes.
+    std::array<bool, 128>    activeNotes {};
+    std::array<uint8_t, 128> noteHistory {};
+    int                      noteHistoryCount = 0;
+    std::array<bool, 12>     midiChordMask {};
 
     // SPSC Lock-Free FIFO (decimated to every 4 YIN hops = 8.0 ms)
     sdtune::LockFreeFifo<sdtune::PitchPacket, 1024> pitchFifo;

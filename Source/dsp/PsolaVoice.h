@@ -469,8 +469,22 @@ public:
             const double maxSafePos = static_cast<double>(nRef + static_cast<int64_t>(latencySamples) - 4);
             const double grainSpan = std::ceil(static_cast<double>(H) * alphaFmt);
 
-            int64_t minSafeEpoch = static_cast<int64_t>(std::ceil(minSafePos + grainSpan));
-            int64_t maxSafeEpoch = static_cast<int64_t>(std::floor(maxSafePos - grainSpan));
+            // Cap the span used for the epoch search window so the
+            // window always stays at least one full period wide on each
+            // side of nRef. At low f0 with a large formant shift the raw
+            // span exceeds the safe half-width (e.g. 48 kHz, 65 Hz,
+            // alphaFmt 2.0: span 1476 > 764), which inverted the window
+            // and collapsed the search to nRef alone -- generally not an
+            // epoch mark -- so grains lost epoch alignment. Epoch marks
+            // are spaced 0.8-1.2 * T0 apart, so a +-T0 window always
+            // contains at least one. Grain reads that would leave the
+            // safe range are still clamped per sample in
+            // synthesizeGrain().
+            const double maxWindowSpan = std::max(0.0, static_cast<double>(latencySamples - 4) - T0);
+            const double effectiveGrainSpan = std::min(grainSpan, maxWindowSpan);
+
+            int64_t minSafeEpoch = static_cast<int64_t>(std::ceil(minSafePos + effectiveGrainSpan));
+            int64_t maxSafeEpoch = static_cast<int64_t>(std::floor(maxSafePos - effectiveGrainSpan));
             if (minSafeEpoch > maxSafeEpoch)
             {
                 minSafeEpoch = static_cast<int64_t>(std::round((minSafePos + maxSafePos) * 0.5));

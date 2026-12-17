@@ -317,7 +317,7 @@ public:
         const float heightF = bounds.getHeight();
 
         const float minMidi = viewCenterMidi - static_cast<float>(spanSemitones) * 0.5f;
-        const float maxMidi = viewCenterMidi + spanSemitones * 0.5f;
+        const float maxMidi = viewCenterMidi + static_cast<float>(spanSemitones) * 0.5f;
 
         // 1. Static background: one cached octave tile, stacked by integer pixels.
         //    The tile covers midi [12k, 12k+12); its top edge is midi 12k+12.
@@ -404,7 +404,7 @@ public:
 
         // 5. Pitch trajectories (sub-pixel, unvoiced gaps break the lines)
         paintTrajectories(g, juce::Rectangle<float>(scopeX, 0.0f, scopeW, heightF),
-                          minMidi, maxMidi, pal, s);
+                          pal, s);
 
         // 6. Right-end current lock markers: hollow circle = input, filled = corrected (7 px)
         if (latestPacket.voiced != 0)
@@ -776,7 +776,7 @@ private:
     }
 
     void paintTrajectories(juce::Graphics& g, const juce::Rectangle<float>& area,
-                           float minMidi, float maxMidi, const sd::ui::ThemePalette& pal, float s)
+                           const sd::ui::ThemePalette& pal, float s)
     {
         juce::Graphics::ScopedSaveState clip(g);
         g.reduceClipRegion(area.toNearestInt());
@@ -835,7 +835,6 @@ private:
         g.setColour(pal.mainAccent);
         g.strokePath(correctedPath, juce::PathStrokeType(2.5f * s, juce::PathStrokeType::curved,
                                                          juce::PathStrokeType::rounded));
-        juce::ignoreUnused(minMidi, maxMidi);
     }
 
     void paintDetuneDynamic(juce::Graphics& g, float detuneX, const sd::ui::ThemePalette& pal, float s)

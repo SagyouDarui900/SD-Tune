@@ -73,9 +73,13 @@ public:
 
         hopSamples = std::max(1, static_cast<int>(std::round(sampleRate * 0.002)));
 
-        // Configure 2nd-order Butterworth filters
+        // Configure Butterworth filters. The 1800 Hz lowpass is a
+        // 4th-order cascade (two biquads) so high-frequency noise is
+        // attenuated by ~90 dB at the decimation folding band instead
+        // of ~45 dB with a single 2nd-order stage.
         hpf50.setHighPass(sampleRate, 50.0);
-        lpf1800.setLowPass(sampleRate, 1800.0);
+        lpf1800Stage1.setLowPass(sampleRate, 1800.0, 0.54119610f);
+        lpf1800Stage2.setLowPass(sampleRate, 1800.0, 1.30656297f);
         hpf4000.setHighPass(sampleRate, 4000.0);
 
         reset();
@@ -90,7 +94,8 @@ public:
         yinCmndf.fill(1.0f);
 
         hpf50.reset();
-        lpf1800.reset();
+        lpf1800Stage1.reset();
+        lpf1800Stage2.reset();
         hpf4000.reset();
 
         analysisEnabled = true;
@@ -130,7 +135,7 @@ public:
         const float hfSample = hpf4000.process(monoSample);
         hfMonoRing[ringSlot] = hfSample;
 
-        const float bpfSample = lpf1800.process(hpf50.process(monoSample));
+        const float bpfSample = lpf1800Stage2.process(lpf1800Stage1.process(hpf50.process(monoSample)));
         bpfMonoRing[ringSlot] = bpfSample;
 
         if (decimCounter == 0)
@@ -187,13 +192,12 @@ private:
 
         void reset() noexcept { z1 = 0.0f; z2 = 0.0f; }
 
-        void setLowPass(double sr, double freqHz) noexcept
+        void setLowPass(double sr, double freqHz, float q = 0.70710678118654752440f) noexcept
         {
             constexpr float kPi = 3.14159265358979323846f;
-            constexpr float kInvSqrt2 = 0.70710678118654752440f;
             const float w0 = 2.0f * kPi * std::min(static_cast<float>(freqHz), 0.45f * static_cast<float>(sr)) / static_cast<float>(sr);
             const float cosW0 = std::cos(w0);
-            const float alpha = std::sin(w0) * kInvSqrt2; // alpha = sin(w0)/(2*Q), Q=1/sqrt(2) -> sin(w0)/sqrt(2)
+            const float alpha = std::sin(w0) / (2.0f * q);
             const float a0Inv = 1.0f / (1.0f + alpha);
 
             b0 = ((1.0f - cosW0) * 0.5f) * a0Inv;
@@ -552,7 +556,8 @@ private:
     std::array<float, kMaxYinLag + 1> yinCmndf {};
 
     Biquad hpf50;
-    Biquad lpf1800;
+    Biquad lpf1800Stage1;
+    Biquad lpf1800Stage2;
     Biquad hpf4000;
 
     bool analysisEnabled = true; // M6: false skips analyzeFrame only; rings stay warm

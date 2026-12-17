@@ -231,6 +231,60 @@ void testMidiLastNoteAndAllNotesOff()
     std::cout << "  [OK] MIDI monophonic last-note stack & CC 123 All Notes Off passed\n";
 }
 
+// Holding more notes than the old 32-entry note history could keep used
+// to evict the oldest held note from the history; releasing the other
+// notes then dropped MIDI mode even though a note was still held.
+void testMidiHistoryBeyond32Notes()
+{
+    SDTuneAudioProcessor proc;
+    proc.prepareToPlay(48000.0, 256);
+    setParam(proc, "tune_midi", 1.0f);
+    setParam(proc, "tune_scale", 1.0f);
+    setParam(proc, "tune_chord", 0.0f);
+    setParam(proc, "tune_speed", 100.0f);
+
+    juce::AudioBuffer<float> buf(2, 256);
+    juce::MidiBuffer midi;
+
+    double phase = 0.0;
+    const double inc = kTwoPi * 440.0 / 48000.0;
+    auto pushToneBlock = [&](juce::MidiBuffer& m)
+    {
+        for (int i = 0; i < 256; ++i)
+        {
+            const float v = static_cast<float>(0.5 * std::sin(phase));
+            buf.setSample(0, i, v);
+            buf.setSample(1, i, v);
+            phase += inc;
+        }
+        proc.processBlock(buf, m);
+        m.clear();
+    };
+
+    // Hold 40 notes (36..75), then release all but the oldest (36).
+    for (int note = 36; note <= 75; ++note)
+        midi.addEvent(juce::MidiMessage::noteOn(1, note, static_cast<uint8_t>(100)), 0);
+    for (int b = 0; b < 25; ++b)
+        pushToneBlock(midi);
+
+    const auto pktHeld = proc.getLatestTelemetryPacket();
+    CHECK(pktHeld.tuneMode == 2);
+    CHECK(std::abs(pktHeld.pitchTargetMidi - 75.0f) < 0.05f);
+
+    for (int note = 37; note <= 75; ++note)
+        midi.addEvent(juce::MidiMessage::noteOff(1, note), 0);
+    for (int b = 0; b < 25; ++b)
+        pushToneBlock(midi);
+
+    // Note 36 is still held: MIDI mode must stay active on it.
+    const auto pkt = proc.getLatestTelemetryPacket();
+    CHECK(pkt.voiced == 1);
+    CHECK(pkt.tuneMode == 2);
+    CHECK(std::abs(pkt.pitchTargetMidi - 36.0f) < 0.05f);
+
+    std::cout << "  [OK] MIDI history beyond 32 notes keeps the oldest held note\n";
+}
+
 void testEqualPowerPanLimiterAndMonoFallback()
 {
     SDTuneAudioProcessor proc;
@@ -351,6 +405,69 @@ void testStateAndPresetsAndScaleTransaction()
 
     std::cout << "  [OK] State serialization, presets, Scale transaction, & multi-rate end-to-end passed\n";
 }
+
+// A session saved before a parameter existed must not leak the reused
+// instance's current value into that parameter: missing parameters are
+// reset to their declared defaults on restore.
+void testStateMissingParameterRepair()
+{
+    SDTuneAudioProcessor proc1;
+    setParam(proc1, "t2_shift", 1.5f);
+    setParam(proc1, "master_vol", -12.0f);
+
+    juce::MemoryBlock state;
+    proc1.getStateInformation(state);
+
+    // Remove the t2_shift PARAM child, simulating an older session.
+    auto xml = juce::AudioProcessor::getXmlFromBinary(state.getData(), static_cast<int>(state.getSize()));
+    CHECK(xml != nullptr);
+    bool removed = false;
+    for (int i = xml->getNumChildElements() - 1; i >= 0; --i)
+    {
+        auto* child = xml->getChildElement(i);
+        if (child != nullptr && child->hasTagName("PARAM") && child->getStringAttribute("id") == "t2_shift")
+        {
+            xml->removeChildElement(child, true);
+            removed = true;
+        }
+    }
+    CHECK(removed);
+
+    juce::MemoryBlock oldState;
+    juce::AudioProcessor::copyXmlToBinary(*xml, oldState);
+
+    SDTuneAudioProcessor proc2;
+    setParam(proc2, "t2_shift", 3.0f); // stale value in the reused instance
+    proc2.setStateInformation(oldState.getData(), static_cast<int>(oldState.getSize()));
+
+    // Missing parameter falls back to its declared default (0.0 st),
+    // while parameters present in the XML restore normally. (JUCE's
+    // replaceState already defaults missing parameters; the repair
+    // block is a guard for non-finite values and for JUCE behavior
+    // changes -- see the non-finite case below.)
+    CHECK(std::abs(proc2.getAPVTS().getRawParameterValue("t2_shift")->load() - 0.0f) < 0.01f);
+    CHECK(std::abs(proc2.getAPVTS().getRawParameterValue("master_vol")->load() - (-12.0f)) < 0.01f);
+
+    // Non-finite value in the saved XML must also fall back to the
+    // declared default instead of poisoning the parameter.
+    auto xml2 = juce::AudioProcessor::getXmlFromBinary(state.getData(), static_cast<int>(state.getSize()));
+    CHECK(xml2 != nullptr);
+    for (int i = 0; i < xml2->getNumChildElements(); ++i)
+    {
+        auto* child = xml2->getChildElement(i);
+        if (child != nullptr && child->hasTagName("PARAM") && child->getStringAttribute("id") == "t2_shift")
+            child->setAttribute("value", "nan");
+    }
+    juce::MemoryBlock nanState;
+    juce::AudioProcessor::copyXmlToBinary(*xml2, nanState);
+
+    SDTuneAudioProcessor proc3;
+    setParam(proc3, "t2_shift", 3.0f);
+    proc3.setStateInformation(nanState.getData(), static_cast<int>(nanState.getSize()));
+    CHECK(std::abs(proc3.getAPVTS().getRawParameterValue("t2_shift")->load() - 0.0f) < 0.01f);
+
+    std::cout << "  [OK] Missing / non-finite parameter in restored state resets to default\n";
+}
 // P0-2 regression: non-finite input must not poison the DC blocker or
 // the pitch detector. After a NaN/Inf segment, finite input must produce
 // finite, non-silent output again and pitch detection must recover.
@@ -446,8 +563,10 @@ int main()
     testPdcAlignmentAcrossBlockSizes();
     testStartupZeroPitchJumpAndCrossfade();
     testMidiLastNoteAndAllNotesOff();
+    testMidiHistoryBeyond32Notes();
     testEqualPowerPanLimiterAndMonoFallback();
     testStateAndPresetsAndScaleTransaction();
+    testStateMissingParameterRepair();
     testNonFiniteInputRecovery();
 
     std::cout << "All IntegrationTest checks PASSED.\n";

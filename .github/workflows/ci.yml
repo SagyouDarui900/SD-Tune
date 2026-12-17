@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     name: Build & Test (Windows x64)
@@ -121,3 +124,52 @@ jobs:
       - name: Run tests
         run: |
           ctest --test-dir build -C Release --output-on-failure
+
+  sanitizers:
+    name: ASan + UBSan (Linux x64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libgl1-mesa-dev \
+            libx11-dev \
+            libxcomposite-dev \
+            libxcursor-dev \
+            libxext-dev \
+            libxinerama-dev \
+            libxrandr-dev \
+            libxrender-dev
+
+      # Debug build of the test targets only, instrumented with
+      # AddressSanitizer and UndefinedBehaviorSanitizer. Catches ring
+      # buffer overruns and UB in the DSP code that the Release build
+      # would silently tolerate. Leak detection is off: JUCE statics
+      # report benign leaks at exit that are not plugin bugs.
+      - name: Configure CMake (sanitizers)
+        run: |
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build tests (sanitizers)
+        run: |
+          cmake --build build-asan --target PitchDetectorTest TargetResolverTest PsolaVoiceTest IntegrationTest --parallel 2
+
+      - name: Run tests (sanitizers)
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          ctest --test-dir build-asan --output-on-failure
+
