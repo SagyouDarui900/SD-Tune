@@ -132,8 +132,8 @@
 
 ```powershell
 # 1. サブモジュール（JUCE）を含めてクローン
-git clone --recurse-submodules https://github.com/SagyouDarui900/SD-tune.git
-cd SD-tune
+git clone --recurse-submodules https://github.com/SagyouDarui900/SD-Tune.git
+cd SD-Tune
 
 # 2. CMake 構成
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
@@ -161,10 +161,12 @@ ctest --test-dir build -C Release --output-on-failure
 
 GitHub Actions は `main` への push と pull request でビルドとテストを実行します。タグ `v*` の push では Windows ビルドとテストを実行し、Release を作成します。ワークフローは `.github/workflows/ci.yml` と `.github/workflows/release.yml` です。
 
-## ディレクトリ構成
+## 仕様上の補足
+
+### ディレクトリ構成
 
 ```text
-SD-tune/
+SD-Tune/
 ├── CMakeLists.txt
 ├── LICENSE
 ├── Resources/
@@ -197,8 +199,13 @@ SD-tune/
 └── JUCE/                    # git サブモジュール (JUCE 8)
 ```
 
+## 注意事項
+
+- 本プラグインは生成 AI のサポートを受けて作成されました。個別の環境依存の不具合や機能追加要望には対応できない場合があります。不具合修正等のプルリクエストは受け付けています。
+- 本ソフトウェアの使用によって生じた損害や障害について、作成者は責任を負いません。
+
 ## ライセンス
 
-- **本体ソースコード**: MIT License（[LICENSE](LICENSE)、Copyright (c) 2026 SD-Audio）
+- **本体ソースコード**: MIT License（[LICENSE](LICENSE)、Copyright (c) 2026 🈂️行）
 - **組み込みフォント**: SIL Open Font License 1.1（`Resources/Fonts/Audiowide-OFL.txt`、`Resources/Fonts/ShareTechMono-OFL.txt`）
-- **JUCE 8**: [JUCE ライセンス条項](https://juce.com/juce-8-licence/) に準拠
+- **JUCE 8**: [JUCE ライセンス条項](https://juce.com/juce-8-licence/) に準拠します。

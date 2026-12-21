@@ -132,8 +132,8 @@ Requirements: Windows 10 / 11 (x64), CMake 3.22 or later, Visual Studio 2022 (De
 
 ```powershell
 # 1. Clone with the JUCE submodule
-git clone --recurse-submodules https://github.com/SagyouDarui900/SD-tune.git
-cd SD-tune
+git clone --recurse-submodules https://github.com/SagyouDarui900/SD-Tune.git
+cd SD-Tune
 
 # 2. Configure CMake
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
@@ -161,10 +161,12 @@ ctest --test-dir build -C Release --output-on-failure
 
 GitHub Actions runs the build and tests on pushes and pull requests to `main`. A push of a `v*` tag runs the Windows build and tests and creates a Release. The workflows are `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
 
-## Directory Structure
+## Notes on Specifications
+
+### Directory Structure
 
 ```text
-SD-tune/
+SD-Tune/
 ├── CMakeLists.txt
 ├── LICENSE
 ├── Resources/
@@ -197,8 +199,13 @@ SD-tune/
 └── JUCE/                    # git submodule (JUCE 8)
 ```
 
+## Notes
+
+- This plugin was created with the support of generative AI. Support for environment-specific issues and feature requests may not be available. Pull requests for bug fixes are welcome.
+- The author is not responsible for any damage or problems arising from the use of this software.
+
 ## License
 
-- **Plugin source code**: MIT License ([LICENSE](LICENSE), Copyright (c) 2026 SD-Audio)
+- **Plugin source code**: MIT License ([LICENSE](LICENSE), Copyright (c) 2026 🈂️行)
 - **Embedded fonts**: SIL Open Font License 1.1 (`Resources/Fonts/Audiowide-OFL.txt`, `Resources/Fonts/ShareTechMono-OFL.txt`)
 - **JUCE 8**: Subject to the [JUCE license terms](https://juce.com/juce-8-licence/)
