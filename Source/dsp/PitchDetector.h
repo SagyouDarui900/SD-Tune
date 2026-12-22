@@ -56,10 +56,14 @@ public:
         prepare(48000.0);
     }
 
-    void prepare(double sr) noexcept
+    // Audit fix 2026-12-22 (P2): the analysis latency follows the
+    // latency mode (16.0 ms default, 8.0 / 4.0 ms low-latency modes).
+    // The YIN window itself does not depend on the latency; only the
+    // nRef offset and the RMS/ZCR window in analyzeFrame() shrink.
+    void prepare(double sr, double latencyMs = 16.0) noexcept
     {
         sampleRate = (sr > 0.0) ? sr : 44100.0;
-        latencySamples = std::max(64, static_cast<int>(std::round(sampleRate * 0.016)));
+        latencySamples = std::max(64, static_cast<int>(std::round(sampleRate * (latencyMs * 0.001))));
 
         // Integer decimation factor: D = 1 (44.1/48k), D = 2 (88.2/96k), D = 4 (192k)
         decimationFactor = std::max(1, static_cast<int>(std::round(sampleRate / 48000.0)));

@@ -33,12 +33,12 @@ void checkDecimationAndSizes(double sr, int expectedD, int expectedLatency, int 
     CHECK(pd.getEffectiveSampleRate() >= 44000.0 && pd.getEffectiveSampleRate() <= 48100.0);
 }
 
-void checkPitchAccuracy(double sr, double freqHz, double maxCentsErr)
+void checkPitchAccuracy(double sr, double freqHz, double maxCentsErr, double latencyMs = 16.0)
 {
     sdtune::DcBlocker dc;
     sdtune::PitchDetector pd;
     dc.prepare(sr);
-    pd.prepare(sr);
+    pd.prepare(sr, latencyMs);
 
     const int totalSamples = static_cast<int>(sr * 0.25);
     double phase = 0.0;
@@ -73,7 +73,17 @@ void checkPitchAccuracy(double sr, double freqHz, double maxCentsErr)
 
     CHECK(voicedCount > 10);
     std::cout << "  [OK] sr=" << sr << " Hz, f0=" << freqHz
-              << " Hz -> max err = " << maxObservedErr << " cents\n";
+              << " Hz, latency=" << latencyMs << " ms -> max err = " << maxObservedErr << " cents\n";
+}
+
+// Audit fix 2026-12-22 (P2): the latency mode only changes the nRef
+// offset and the RMS/ZCR window; the YIN window itself is unchanged,
+// so the detected latency samples must follow the mode exactly.
+void checkLatencySamples(double sr, double latencyMs, int expectedLatency)
+{
+    sdtune::PitchDetector pd;
+    pd.prepare(sr, latencyMs);
+    CHECK(pd.getLatencySamples() == expectedLatency);
 }
 
 // The RMS/HF energy sums in analyzeFrame use float 4-way partial sums.
@@ -267,6 +277,28 @@ int main()
 
     checkOctaveHysteresis();
     checkVoicingGateAndSibilance();
+
+    // Audit fix 2026-12-22 (P2): low-latency modes. The YIN accuracy
+    // must hold at 8 ms and 4 ms as well; the latency samples must
+    // follow the mode at every sample rate.
+    checkLatencySamples(44100.0, 16.0, 706);
+    checkLatencySamples(44100.0,  8.0, 353);
+    checkLatencySamples(44100.0,  4.0, 176);
+    checkLatencySamples(48000.0, 16.0, 768);
+    checkLatencySamples(48000.0,  8.0, 384);
+    checkLatencySamples(48000.0,  4.0, 192);
+    checkLatencySamples(96000.0,  8.0, 768);
+    checkLatencySamples(96000.0,  4.0, 384);
+    checkLatencySamples(192000.0, 8.0, 1536);
+    checkLatencySamples(192000.0, 4.0, 768);
+
+    for (double latencyMs : { 8.0, 4.0 })
+    {
+        checkPitchAccuracy(48000.0, 82.4069, 1.5, latencyMs);
+        checkPitchAccuracy(48000.0, 110.0,   1.5, latencyMs);
+        checkPitchAccuracy(48000.0, 220.0,   1.5, latencyMs);
+        checkPitchAccuracy(48000.0, 440.0,   1.5, latencyMs);
+    }
 
     std::cout << "All PitchDetectorTest checks PASSED.\n";
     return 0;

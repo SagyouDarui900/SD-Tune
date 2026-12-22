@@ -55,6 +55,38 @@ jobs:
         run: |
           ctest --test-dir build -C Release --output-on-failure
 
+      # VST3 validation with pluginval (strictness 5, GUI tests
+      # skipped: the runner is headless). A non-zero exit fails the
+      # job; the text logs are uploaded even on failure.
+      # NOTE (audit fix 2026-12-22): --junit-xml does not exist in
+      # pluginval 1.0.4 — it was added in 2.0.0 (pre-release as of
+      # 2026-12-22) — so the old flag was silently ignored and no
+      # reports/pluginval.xml was ever written, which made the
+      # upload step warn "no files found" on every run. Use the
+      # 1.x --output-dir log files instead; switch back to
+      # --junit-xml when the pinned pluginval is upgraded to a
+      # final 2.0.0 release.
+      - name: Validate VST3 with pluginval
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path reports
+          $zip = "pluginval_Windows.zip"
+          Invoke-WebRequest -Uri "https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Windows.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath pluginval -Force
+          $exe = (Get-ChildItem -Path "pluginval" -Recurse -Filter "pluginval.exe" | Select-Object -First 1).FullName
+          if (-not $exe) { throw "pluginval.exe not found in downloaded archive" }
+          $vst3Path = (Get-ChildItem -Path "build" -Recurse -Directory -Filter "SD-Tune.vst3" | Select-Object -First 1).FullName
+          if (-not $vst3Path) { throw "SD-Tune.vst3 not found under build/" }
+          & $exe validate --strictness-level 5 --skip-gui-tests --output-dir reports "$vst3Path"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload pluginval Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SD-Tune-pluginval
+          path: reports/
+
       # ------------------------------------------------------------------ #
       # 6. Upload VST3 artifact for manual smoke-testing
       # ------------------------------------------------------------------ #

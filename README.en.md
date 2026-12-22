@@ -7,8 +7,8 @@ SD-Tune is a 64-bit VST3 plugin that detects the pitch of input audio and correc
 - **Format**: VST3 (64-bit)
 - **Operating system**: Windows 10 / Windows 11 (x64)
 - **Framework**: JUCE 8 (C++20)
-- **Version**: 1.0.12
-- **License**: MIT License (plugin source code)
+- **Version**: 1.1.0
+- **License**: MIT License (plugin source code). Distributing the VST3 binary linked against JUCE 8 is subject to the AGPLv3 conditions (see "License").
 
 ## Features
 
@@ -20,18 +20,21 @@ SD-Tune is a 64-bit VST3 plugin that detects the pitch of input audio and correc
   - Target pitch follows this priority order: `To MIDI` (monophonic, last-note priority) → `To MIDI + MIDI Chord` → `To Scale` (12-note switches / scale preset) → `Thru`.
   - When unvoiced audio continues for `50 ms`, the IIR state and EPOCH tracking are reset together.
   - Vibrato separation with a `6.0 Hz` first-order low-pass filter (`Nuance`), IIR portamento (`Tune Speed`, `0–150 ms`), and overall correction amount (`Amount`).
+  - `Humanize` gradually relaxes the correction back toward the raw input pitch while the same target note is sustained (time constant `0.5 s`). `Note Transition` glides the target pitch over `0–200 ms` when the note changes. At `0 %` both behave as before the change (they are available through host automation; there are no knobs for them on the panel).
+  - There are `23` scale presets (14 scales including the church modes, Blues, and Harmonic Major, 7 chords, and 2 utilities). While `LOCK` is on (default), applying a factory preset keeps the current key/scale (the 12-note switches). While it is off, the preset overwrites the mask with chromatic.
 - **Dual peak-sync TD-PSOLA engine**
   - EPOCH tracking runs at the native rate before decimation, which limits time-quantization jitter at high sample rates.
   - Tone 1 and Tone 2 share the corrected pitch trajectory, each with independent Transpose, Fine, Formant Shift, Formant Preserve (`Presv`), Level, and equal-power Pan (4-point cubic Catmull-Rom interpolation and normalized OLA).
-- **Fixed latency compensation (PDC) and output protection**
-  - Fixed `16.0 ms` lookahead PDC (`706 / 768 / 1411 / 1536 / 3072` samples) is reported to the host at all sample rates, keeping Tone 1, Tone 2, and Bypass in phase and time sync.
-  - During host bypass, `processBlockBypassed()` delays the input by `16.0 ms` and outputs it, so the delay amount is kept. Pitch detection, PSOLA, and the limiter do not run during bypass.
+- **Latency compensation (PDC) and output protection**
+  - By default, `16.0 ms` lookahead PDC (`706 / 768 / 1411 / 1536 / 3072` samples) is reported to the host, keeping Tone 1, Tone 2, and Bypass in phase and time sync. The `LAT` button in the sidebar switches to the `8.0 ms` / `4.0 ms` low-latency modes. Switching re-initialises the DSP and the host re-compensates to the new delay. In low-latency modes the YIN analysis window and the EPOCH search range narrow, so sound quality may degrade on low notes (below about `255 Hz`), especially at `4.0 ms`.
+  - During host bypass, `processBlockBypassed()` delays the input by the current delay amount and outputs it, so the delay amount is kept. Pitch detection, PSOLA, and the limiter do not run during bypass.
+  - `Calib` is smoothed over `5.0 ms` and Tone 1 / Tone 2 `Trans` over `3.0 ms`, so abrupt automation or preset changes are less likely to click. While smoothing, the pitch glides from the old value to the new one over a few milliseconds (a short ramp, not a true crossfade).
   - Zero-latency two-stage safety limiter at the output (`-0.3 dBFS` soft-knee IIR and `0.0 dBFS` hard clamp).
 - **Real-time processing and user interface**
   - Lock-free implementation with no dynamic memory allocation in `processBlock()` (`juce::AbstractFifo` packet transfer at `8.0 ms` intervals).
   - Fixed aspect ratio (`16:10`) resize (reference `960 × 600 px`). The UI uses a fixed Light / Orange palette. There is no theme switch. Display fonts are Audiowide and Share Tech Mono.
   - Auto-scrolling mini keyboard, `160`-point (`1.28 s`) pitch trajectory scope, and detune meter (`-50 cent to +50 cent`).
-  - The `A` / `B` button in the header compares two setting slots. Click switches slots; right-click copies the current slot to the other slot. Switching does not send automation notifications to the host.
+  - The `A` / `B` button in the header compares two setting slots. Click switches slots; right-click copies the current slot to the other slot. Switching does not send automation notifications to the host. The A/B slot contents and the active slot are saved with the project and restored on reload.
 
 ## Glossary
 
@@ -108,7 +111,7 @@ All parameters support DAW automation and project save.
 
 #### Installer (recommended)
 
-1. Download `SD-Tune-v1.0.12-win64-setup.exe` from the Releases page on GitHub and run it.
+1. Download `SD-Tune-v1.1.0-win64-setup.exe` from the Releases page on GitHub and run it.
 2. The installer places `SD-Tune.vst3` in the following directory.
    ```text
    C:\Program Files\Common Files\VST3\SD-Audio\SD-Tune.vst3
@@ -118,7 +121,7 @@ All parameters support DAW automation and project save.
 
 #### ZIP (manual placement)
 
-1. Download `SD-Tune-v1.0.12-win64-vst3.zip` from the Releases page on GitHub.
+1. Download `SD-Tune-v1.1.0-win64-vst3.zip` from the Releases page on GitHub.
 2. Extract the zip and place the `SD-Tune.vst3` folder in the following directory.
    ```text
    C:\Program Files\Common Files\VST3\SD-Tune.vst3
@@ -201,6 +204,8 @@ SD-Tune/
 
 ## Notes
 
+- From v1.1.0, the key/scale lock (`LOCK`, on by default) is added. While it is on, applying a factory preset keeps the 12-note switches. Previously the preset overwrote them with chromatic.
+- From v1.1.0, the manufacturer code changes from `Sdau` to `SgDr`. Existing projects may need to rescan the plugin.
 - This plugin was created with the support of generative AI. Support for environment-specific issues and feature requests may not be available. Pull requests for bug fixes are welcome.
 - The author is not responsible for any damage or problems arising from the use of this software.
 
@@ -208,4 +213,6 @@ SD-Tune/
 
 - **Plugin source code**: MIT License ([LICENSE](LICENSE), Copyright (c) 2026 🈂️行)
 - **Embedded fonts**: SIL Open Font License 1.1 (`Resources/Fonts/Audiowide-OFL.txt`, `Resources/Fonts/ShareTechMono-OFL.txt`)
-- **JUCE 8**: Subject to the [JUCE license terms](https://juce.com/juce-8-licence/)
+- **JUCE 8**: Subject to the [JUCE license terms](https://juce.com/juce-8-licence/). JUCE 8 is available under AGPLv3 or a commercial license. Distributing a VST3 binary linked against JUCE 8 is subject to the AGPLv3 conditions (currently distributed under AGPLv3).
+
+This section is a wording clarification, not legal advice. Refer to the original text of each license.

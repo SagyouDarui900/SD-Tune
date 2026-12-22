@@ -134,7 +134,9 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
             audioProcessor.updateHostDisplay(juce::AudioProcessor::ChangeDetails().withProgramChanged(true));
             for (int k = 0; k < sdtune::kNumFactoryPresets; ++k)
                 presetButtons[static_cast<size_t>(k)].setToggleState(k == i, juce::dontSendNotification);
-            // All factory presets use the chromatic scale mask
+            // Factory presets overwrite the scale mask with chromatic
+            // unless the scale lock is on (audit fix 2026-12-22);
+            // re-derive the header name from the actual mask either way.
             refreshScaleNameFromMask();
             lastScaleMaskCache = readScaleMask();
             isApplyingPreset.store(false, std::memory_order_release);
@@ -165,6 +167,12 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
     scalePresetButton.getProperties().set("singleAction", true);
     scalePresetButton.onClick = [this] { showScalePresetMenu(); };
     addAndMakeVisible(scalePresetButton);
+
+    // Audit fix 2026-12-22 (P0/P1): key/scale lock. ON (default) keeps
+    // the current 12-note scale mask when a factory preset is applied;
+    // OFF lets the preset overwrite it with chromatic.
+    setupToggleButton(scaleLockButton, "scale_lock", "LOCK", false, scaleLockAttachment);
+    scaleLockButton.setTooltip("Scale Lock ON: factory presets keep the current key/scale. OFF: presets overwrite the 12 scale notes with chromatic.");
 
     setupToggleButton(tuneScaleButton, "tune_scale", "SCALE", false, tuneScaleAttachment);
     setupToggleButton(tuneMidiButton,  "tune_midi",  "MIDI",  false, tuneMidiAttachment);
@@ -242,6 +250,28 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
     setupKnob(t2ShiftKnob, "t2_shift", "SHIFT", true,  fmtShift, parseStandardUnitValue);
     setupToggleButton(t2PresvButton, "t2_presv", "PRESV", false, t2PresvAttachment);
 
+    // Audit fix 2026-12-22 (P2): latency mode cycler in the sidebar
+    // (replaces the static "16.0 ms PDC" micro-tag). Click cycles
+    // 16 -> 8 -> 4 ms; switching re-initialises the DSP, so the host
+    // re-compensates to the new delay.
+    latencyButton.setClickingTogglesState(false);
+    latencyButton.setComponentID("latency_mode");
+    latencyButton.setTooltip("Latency mode: click to cycle 16 ms (default) -> 8 ms -> 4 ms. Switching re-initialises the DSP.");
+    latencyButton.onClick = [this]
+    {
+        if (auto* param = audioProcessor.getAPVTS().getParameter("latency_mode"))
+        {
+            const float cur = audioProcessor.getAPVTS().getRawParameterValue("latency_mode")->load();
+            const int next = (static_cast<int>(std::lround(cur)) + 1) % 3;
+            param->beginChangeGesture();
+            param->setValueNotifyingHost(param->convertTo0to1(static_cast<float>(next)));
+            param->endChangeGesture();
+        }
+        updateLatencyButtonText();
+    };
+    latencyButton.addMouseListener(this, true);
+    addAndMakeVisible(latencyButton);
+
     // Register parameter listeners for instant visual update + silent idle wakeup
     auto& apvts = audioProcessor.getAPVTS();
     for (const auto* id : sdtune::kAllParamIds)
@@ -273,7 +303,8 @@ SDTuneAudioProcessorEditor::~SDTuneAudioProcessorEditor()
 
     for (auto& b : scaleNoteButtons)
         b.removeMouseListener(this);
-    for (auto* b : { &tuneScaleButton, &tuneMidiButton, &tuneChordButton, &t1PresvButton, &t2PresvButton })
+    for (auto* b : { &tuneScaleButton, &tuneMidiButton, &tuneChordButton, &t1PresvButton, &t2PresvButton,
+                     &scaleLockButton, &latencyButton })
         b->removeMouseListener(this);
     abBtn.removeMouseListener(this);
 
@@ -458,8 +489,13 @@ void SDTuneAudioProcessorEditor::showScalePresetMenu()
 
     menu.addSeparator();
     menu.addSectionHeader("SCALE");
-    for (int p = 2; p <= 8; ++p)
+    for (int p = 0; p < sdtune::kNumScalePresets; ++p)
     {
+        // Audit fix 2026-12-22 (P1): the sections follow the preset
+        // categories instead of hardcoded index ranges, so the 7 new
+        // scales do not push the chords into the wrong section.
+        if (sdtune::kScalePresets[static_cast<size_t>(p)].category != sdtune::ScalePresetCategory::Scale)
+            continue;
         juce::PopupMenu sub;
         for (int r = 0; r < 12; ++r)
             sub.addItem(p * 16 + r + 1, sdtune::kNoteNames[static_cast<size_t>(r)] + juce::String(" ") + sdtune::kScalePresets[p].name);
@@ -468,8 +504,10 @@ void SDTuneAudioProcessorEditor::showScalePresetMenu()
 
     menu.addSeparator();
     menu.addSectionHeader("CHORD");
-    for (int p = 9; p < sdtune::kNumScalePresets; ++p)
+    for (int p = 0; p < sdtune::kNumScalePresets; ++p)
     {
+        if (sdtune::kScalePresets[static_cast<size_t>(p)].category != sdtune::ScalePresetCategory::Chord)
+            continue;
         juce::PopupMenu sub;
         for (int r = 0; r < 12; ++r)
             sub.addItem(p * 16 + r + 1, sdtune::kNoteNames[static_cast<size_t>(r)] + juce::String(" ") + sdtune::kScalePresets[p].name);
@@ -626,6 +664,11 @@ void SDTuneAudioProcessorEditor::updateVisualStates()
 
     calibControl.refreshFromParameter();
 
+    // Latency mode button (audit fix 2026-12-22, P2): read the live
+    // parameter, not the applied mode, so the label follows an edit
+    // even before the next audio block applies it.
+    updateLatencyButtonText();
+
     // A/B slot display (kept in sync on preset apply, timer ticks and clicks)
     const bool isSlotB = audioProcessor.isSlotBActive();
     abBtn.setButtonText(isSlotB ? "B" : "A");
@@ -661,6 +704,16 @@ void SDTuneAudioProcessorEditor::updateVisualStates()
     t2PresvButton.repaint();
 
     repaint();
+}
+
+void SDTuneAudioProcessorEditor::updateLatencyButtonText()
+{
+    float v = 0.0f;
+    if (auto* p = audioProcessor.getAPVTS().getRawParameterValue("latency_mode"))
+        v = p->load();
+    const int mode = juce::jlimit(0, 2, static_cast<int>(std::lround(v)));
+    static constexpr const char* kLabels[3] = { "LAT 16 ms", "LAT 8 ms", "LAT 4 ms" };
+    latencyButton.setButtonText(kLabels[static_cast<size_t>(mode)]);
 }
 
 void SDTuneAudioProcessorEditor::applyFixedPalette()
@@ -699,7 +752,9 @@ void SDTuneAudioProcessorEditor::timerCallback()
         lastPresetIdx = curProg;
         for (int k = 0; k < sdtune::kNumFactoryPresets; ++k)
             presetButtons[static_cast<size_t>(k)].setToggleState(k == curProg, juce::dontSendNotification);
-        // Host-driven program change also resets the scale mask (chromatic)
+        // Host-driven program change re-derives the scale name from
+        // the actual mask (the mask is chromatic unless the scale lock
+        // is on; audit fix 2026-12-22).
         refreshScaleNameFromMask();
     }
 
@@ -915,11 +970,11 @@ void SDTuneAudioProcessorEditor::rebuildSidebarDecorPath(float renderScale)
         addVia(sidebarDecorLightFillPath, frameRightX, 118.0f * sc, 2.2f * sc);
     }
 
-    // Zone B (sidebar lower part, below the PDC spec tag band at
-    // y = 240..256): double-line Y-trace with a split gusset, double
+    // Zone B (sidebar lower part, below the latency mode button band
+    // at y = 240..256): double-line Y-trace with a split gusset, double
     // staircase trace, framed 6-cell honeycomb rosette with fade vias, and
     // parallel bus traces filling the lower sidebar. Nothing here overlaps
-    // the title, monitors, CALIB control or the PDC tag.
+    // the title, monitors, CALIB control or the latency button.
     {
         // Y-trace: one trunk splits at 45 degrees into two parallel buses
         // (Tone 1 / Tone 2). Each run is a double line: main kLineMain
@@ -1352,17 +1407,9 @@ void SDTuneAudioProcessorEditor::rebuildSidebarStaticImage(float sidebarW, float
     g.drawText("TARGET NOTE", juce::Rectangle<float>(11.0f * scaleX, 130.0f * scaleY, sidebarW - 22.0f * scaleX, juce::jmax(13.0f * scaleY, 11.5f)),
                juce::Justification::centredLeft, false);
 
-    // Sidebar Micro-tag for PDC fixed latency (below the CALIB control),
-    // on a headerBandBg spec-tag band like the "YIN + PSOLA" tag above
-    const float pdcBandH = juce::jmax(16.0f * scaleY, 14.0f);
-    g.setColour(pal.headerBandBg);
-    g.fillRect(11.0f * scaleX, 240.0f * scaleY, sidebarW - 24.0f * scaleX, pdcBandH);
-    g.setColour(pal.textInverted);
-    g.setFont(lookAndFeel.monoFont(10.5f));
-    g.drawFittedText("16.0 ms PDC // ZERO-ALLOC",
-                     juce::Rectangle<int>(juce::roundToInt(14.0f * scaleX), juce::roundToInt(240.0f * scaleY),
-                                          juce::roundToInt(sidebarW - 30.0f * scaleX), juce::roundToInt(pdcBandH)),
-                     juce::Justification::centredLeft, 1, 0.75f);
+    // (The PDC micro-tag band at y240..256 used to be drawn here as
+    // static text; since the 2026-12-22 audit fix it is the latency
+    // mode button, placed in resized().)
 }
 
 void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
@@ -1562,11 +1609,18 @@ void SDTuneAudioProcessorEditor::resized()
     }
 
     // Sidebar CALIB control: below the TARGET NOTE readout and status badge,
-    // above the PDC micro-tag (y242)
+    // above the latency mode button (y240)
     calibControl.setBounds(juce::roundToInt(11.0f * scaleX),
                            juce::roundToInt(216.0f * scaleY),
                            sidebarW - juce::roundToInt(22.0f * scaleX),
                            juce::roundToInt(20.0f * scaleY));
+
+    // Sidebar latency mode button (audit fix 2026-12-22, P2): on the
+    // former PDC micro-tag band (y240..256).
+    latencyButton.setBounds(juce::roundToInt(11.0f * scaleX),
+                            juce::roundToInt(240.0f * scaleY),
+                            sidebarW - juce::roundToInt(24.0f * scaleX),
+                            juce::roundToInt(16.0f * scaleY));
 
     // Piano roll canvas below the header bar
     visualizer.setBounds(sidebarW, headerH, getWidth() - sidebarW, visH - headerH);
@@ -1654,11 +1708,16 @@ void SDTuneAudioProcessorEditor::resized()
                 cx - bkW / 2, blackY, bkW, keyH);
         }
 
-        // Row 1: SCALE PRESET (top half) + SCALE/MIDI/CHORD (bottom half)
+        // Row 1: SCALE PRESET + LOCK (top half) + SCALE/MIDI/CHORD (bottom half)
         const int row1Y = ctrlY + rowH;
         const int halfH = rowH / 2;
         const int presetBtnH = juce::roundToInt(32.0f * scaleY);
-        scalePresetButton.setBounds(innerX, row1Y + (halfH - presetBtnH) / 2, innerW, presetBtnH);
+        // Audit fix 2026-12-22 (P0/P1): the scale lock toggle shares
+        // the top half with SCALE PRESET.
+        const int lockBtnW = juce::roundToInt(52.0f * scaleX);
+        const int presetGap = juce::roundToInt(6.0f * scaleX);
+        scalePresetButton.setBounds(innerX, row1Y + (halfH - presetBtnH) / 2, innerW - lockBtnW - presetGap, presetBtnH);
+        scaleLockButton.setBounds(innerX + innerW - lockBtnW, row1Y + (halfH - presetBtnH) / 2, lockBtnW, presetBtnH);
 
         const int modeBtnH = juce::roundToInt(34.0f * scaleY);
         const int modeBtnW = juce::roundToInt(60.0f * scaleX);

@@ -15,6 +15,51 @@ inline void computeEqualPowerPan(float panPercent, float& gL, float& gR) noexcep
     gL = std::cos(theta);
     gR = std::sin(theta);
 }
+
+// Audit fix 2026-12-22 (P1): repairs a restored A/B slot tree the
+// same way setStateInformation() repairs the main state. Every
+// declared parameter must be present with a finite value, otherwise
+// it is reset to its declared default, so a later toggleAB() ->
+// replaceState(slot) cannot leak a stale value from the reused
+// instance into a parameter the saved slot predates.
+void sanitizeSlotStateTree(juce::AudioProcessor& proc, juce::ValueTree& slot)
+{
+    if (!slot.isValid())
+        return;
+
+    for (auto* param : proc.getParameters())
+    {
+        auto* ranged = dynamic_cast<juce::RangedAudioParameter*>(param);
+        if (ranged == nullptr)
+            continue;
+
+        const auto id = ranged->getParameterID();
+        juce::ValueTree child;
+        for (auto c : slot)
+        {
+            if (c.hasType("PARAM") && c.getProperty("id").toString() == id)
+            {
+                child = c;
+                break;
+            }
+        }
+
+        const double defPlain = static_cast<double>(ranged->convertFrom0to1(ranged->getDefaultValue()));
+        if (!child.isValid())
+        {
+            juce::ValueTree p("PARAM");
+            p.setProperty("id", id, nullptr);
+            p.setProperty("value", defPlain, nullptr);
+            slot.addChild(p, -1, nullptr);
+        }
+        else
+        {
+            const double v = static_cast<double>(child.getProperty("value", 0.0));
+            if (!std::isfinite(v))
+                child.setProperty("value", defPlain, nullptr);
+        }
+    }
+}
 } // namespace
 
 SDTuneAudioProcessor::SDTuneAudioProcessor()
@@ -29,7 +74,7 @@ SDTuneAudioProcessor::SDTuneAudioProcessor()
     tuneSpeedParam        = apvts.getRawParameterValue("tune_speed");
     nuanceParam           = apvts.getRawParameterValue("nuance");
     amountParam           = apvts.getRawParameterValue("amount");
-    calibImmediateParam   = apvts.getRawParameterValue("calib");
+    calibParam            = apvts.getRawParameterValue("calib");
     tuneScaleParam        = apvts.getRawParameterValue("tune_scale");
     tuneMidiParam         = apvts.getRawParameterValue("tune_midi");
     tuneChordParam        = apvts.getRawParameterValue("tune_chord");
@@ -42,22 +87,28 @@ SDTuneAudioProcessor::SDTuneAudioProcessor()
     bypPanParam           = apvts.getRawParameterValue("byp_pan");
     t1LevelParam          = apvts.getRawParameterValue("t1_level");
     t1PanParam            = apvts.getRawParameterValue("t1_pan");
-    t1TransImmediateParam = apvts.getRawParameterValue("t1_trans");
+    t1TransParam          = apvts.getRawParameterValue("t1_trans");
     t1FineParam           = apvts.getRawParameterValue("t1_fine");
     t1ShiftParam          = apvts.getRawParameterValue("t1_shift");
     t1PresvParam          = apvts.getRawParameterValue("t1_presv");
     t2LevelParam          = apvts.getRawParameterValue("t2_level");
     t2PanParam            = apvts.getRawParameterValue("t2_pan");
-    t2TransImmediateParam = apvts.getRawParameterValue("t2_trans");
+    t2TransParam          = apvts.getRawParameterValue("t2_trans");
     t2FineParam           = apvts.getRawParameterValue("t2_fine");
     t2ShiftParam          = apvts.getRawParameterValue("t2_shift");
     t2PresvParam          = apvts.getRawParameterValue("t2_presv");
+
+    // Audit fix 2026-12-22 (P0/P1/P2)
+    scaleLockParam   = apvts.getRawParameterValue("scale_lock");
+    humanizeParam    = apvts.getRawParameterValue("humanize");
+    noteTransParam   = apvts.getRawParameterValue("note_trans");
+    latencyModeParam = apvts.getRawParameterValue("latency_mode");
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout SDTuneAudioProcessor::createParameterLayout()
 {
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
-    params.reserve(34);
+    params.reserve(38);
 
     // 1..3 Correction curve
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
@@ -75,7 +126,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout SDTuneAudioProcessor::create
         juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 100.0f,
         juce::AudioParameterFloatAttributes().withLabel("%")));
 
-    // 4 Master Tuning Reference (Immediate — no SmoothedValue)
+    // 4 Master Tuning Reference (smoothed 5.0 ms since the 2026-12-22
+    // audit fix; was read immediately before that)
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("calib", 1), "Calib",
         juce::NormalisableRange<float>(430.0f, 450.0f, 0.1f), 440.0f,
@@ -173,6 +225,38 @@ juce::AudioProcessorValueTreeState::ParameterLayout SDTuneAudioProcessor::create
     params.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID("t2_presv", 1), "Tone 2 Presv", true));
 
+    // 35 Key/Scale Lock (audit fix 2026-12-22, P0/P1): when ON
+    // (default), applying a factory preset keeps the current 12-note
+    // scale mask instead of overwriting it with chromatic. There is no
+    // separate "key" parameter; the key/scale is defined only by the
+    // 12 scale-note toggles.
+    params.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID("scale_lock", 1), "Scale Lock", true));
+
+    // 36 Humanize (audit fix 2026-12-22, P2): on a sustained target
+    // note the correction relaxes back toward the raw input pitch
+    // (0.5 s time constant, scaled by this amount). 0% = no
+    // relaxation (pre-fix behaviour).
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("humanize", 1), "Humanize",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 0.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    // 37 Note Transition (audit fix 2026-12-22, P2): glide time
+    // applied to the snapped target when the note changes, 0..200 ms.
+    // 0% = no glide (pre-fix behaviour).
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("note_trans", 1), "Note Transition",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 0.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    // 38 Latency Mode (audit fix 2026-12-22, P2): 16 ms (default),
+    // 8 ms, 4 ms. Switching re-initialises the DSP (brief dropout)
+    // and the host re-compensates to the new delay.
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID("latency_mode", 1), "Latency Mode",
+        juce::StringArray { "16 ms", "8 ms", "4 ms" }, 0));
+
     return { params.begin(), params.end() };
 }
 
@@ -206,11 +290,15 @@ void SDTuneAudioProcessor::resetAllDsp() noexcept
 void SDTuneAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBlock*/)
 {
     currentSampleRate = (sampleRate > 0.0) ? sampleRate : 48000.0;
-    currentLatencySamples = std::max(64, static_cast<int>(std::round(currentSampleRate * 0.016)));
+    // Audit fix 2026-12-22 (P2): the latency follows the latency_mode
+    // parameter (16 ms default, 8 / 4 ms low-latency modes).
+    if (latencyModeParam != nullptr)
+        currentLatencyMode = juce::jlimit(0, 2, static_cast<int>(std::lround(latencyModeParam->load())));
+    currentLatencySamples = latencySamplesForMode(currentLatencyMode, currentSampleRate);
     setLatencySamples(currentLatencySamples);
 
     dcBlocker.prepare(currentSampleRate);
-    pitchDetector.prepare(currentSampleRate);
+    pitchDetector.prepare(currentSampleRate, latencyMsForMode(currentLatencyMode));
     targetResolver.prepare(currentSampleRate);
     // Both voices share one EpochTracker: they receive identical
     // (nRef, nWrite, bpfRing, f0Hz, voiced, shouldResetEpoch) inputs, so
@@ -229,6 +317,11 @@ void SDTuneAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBloc
     tuneSpeedSmooth.reset(currentSampleRate, kSmoothSec);
     nuanceSmooth.reset(currentSampleRate, kSmoothSec);
     amountSmooth.reset(currentSampleRate, kSmoothSec);
+    calibSmooth.reset(currentSampleRate, kSmoothSec);
+    // Audit fix 2026-12-22 (P2): 3.0 ms ramps for the transpose steps.
+    constexpr double kTransSmoothSec = 0.003;
+    t1TransSmooth.reset(currentSampleRate, kTransSmoothSec);
+    t2TransSmooth.reset(currentSampleRate, kTransSmoothSec);
     masterGainSmooth.reset(currentSampleRate, kSmoothSec);
     bypGainSmooth.reset(currentSampleRate, kSmoothSec);
     bypPanSmooth.reset(currentSampleRate, kSmoothSec);
@@ -244,6 +337,9 @@ void SDTuneAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBloc
     tuneSpeedSmooth.setCurrentAndTargetValue(tuneSpeedParam->load());
     nuanceSmooth.setCurrentAndTargetValue(nuanceParam->load());
     amountSmooth.setCurrentAndTargetValue(amountParam->load());
+    calibSmooth.setCurrentAndTargetValue(std::clamp(calibParam->load(), 430.0f, 450.0f));
+    t1TransSmooth.setCurrentAndTargetValue(static_cast<float>(static_cast<int>(std::lround(t1TransParam->load()))));
+    t2TransSmooth.setCurrentAndTargetValue(static_cast<float>(static_cast<int>(std::lround(t2TransParam->load()))));
     masterGainSmooth.setCurrentAndTargetValue(std::pow(10.0f, masterVolParam->load() * 0.05f));
     bypGainSmooth.setCurrentAndTargetValue(levelDbToLinear(bypLevelParam->load()));
     bypPanSmooth.setCurrentAndTargetValue(bypPanParam->load());
@@ -355,6 +451,9 @@ void SDTuneAudioProcessor::updateSmoothedTargets(bool skipToTarget, int numSampl
     tuneSpeedSmooth.setTargetValue(tuneSpeedParam->load());
     nuanceSmooth.setTargetValue(nuanceParam->load());
     amountSmooth.setTargetValue(amountParam->load());
+    calibSmooth.setTargetValue(std::clamp(calibParam->load(), 430.0f, 450.0f));
+    t1TransSmooth.setTargetValue(static_cast<float>(static_cast<int>(std::lround(t1TransParam->load()))));
+    t2TransSmooth.setTargetValue(static_cast<float>(static_cast<int>(std::lround(t2TransParam->load()))));
     masterGainSmooth.setTargetValue(std::pow(10.0f, masterVolParam->load() * 0.05f));
 
     bypGainSmooth.setTargetValue(levelDbToLinear(bypLevelParam->load()));
@@ -373,6 +472,9 @@ void SDTuneAudioProcessor::updateSmoothedTargets(bool skipToTarget, int numSampl
         tuneSpeedSmooth.skip(numSamples);
         nuanceSmooth.skip(numSamples);
         amountSmooth.skip(numSamples);
+        calibSmooth.skip(numSamples);
+        t1TransSmooth.skip(numSamples);
+        t2TransSmooth.skip(numSamples);
         masterGainSmooth.skip(numSamples);
         bypGainSmooth.skip(numSamples);
         bypPanSmooth.skip(numSamples);
@@ -409,6 +511,16 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     const int numInputChannels  = getTotalNumInputChannels();
     const int numOutputChannels = getTotalNumOutputChannels();
 
+    // Audit fix 2026-12-22 (P2): a latency_mode change re-initialises
+    // the DSP at the new delay (prepareToPlay resets all DSP state,
+    // including held MIDI notes) and the host re-compensates.
+    if (latencyModeParam != nullptr)
+    {
+        const int newMode = juce::jlimit(0, 2, static_cast<int>(std::lround(latencyModeParam->load())));
+        if (newMode != currentLatencyMode)
+            prepareToPlay(currentSampleRate, numSamples);
+    }
+
     // Process MIDI events cleanly even if buffer is empty
     if (numSamples == 0)
     {
@@ -429,15 +541,17 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     // Update smoothed targets once per block
     updateSmoothedTargets(false, numSamples);
 
-    // Immediate & boolean parameter reads (no smoothing on calib, t1_trans, t2_trans)
-    const float calibHz  = std::clamp(calibImmediateParam->load(), 430.0f, 450.0f);
-    const float t1Trans  = static_cast<float>(static_cast<int>(std::lround(t1TransImmediateParam->load())));
-    const float t2Trans  = static_cast<float>(static_cast<int>(std::lround(t2TransImmediateParam->load())));
+    // Boolean parameter reads. calib, t1_trans and t2_trans are
+    // smoothed per sample in the loop (audit fix 2026-12-22, P2);
+    // Humanize / Note Transition are read once per block (their
+    // effect is inherently gradual, so no extra smoothing is needed).
     const bool tuneScale = (tuneScaleParam->load() >= 0.5f);
     const bool tuneMidi  = (tuneMidiParam->load()  >= 0.5f);
     const bool tuneChord = (tuneChordParam->load() >= 0.5f);
     const bool t1Presv   = (t1PresvParam->load()   >= 0.5f);
     const bool t2Presv   = (t2PresvParam->load()   >= 0.5f);
+    const float humanizePct  = std::clamp(humanizeParam->load(), 0.0f, 100.0f);
+    const float noteTransPct = std::clamp(noteTransParam->load(), 0.0f, 100.0f);
 
     std::array<bool, 12> scaleMask {};
     for (size_t k = 0; k < 12; ++k)
@@ -498,6 +612,12 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         const float curNuance     = nuanceSmooth.getNextValue();
         const float curAmount     = amountSmooth.getNextValue();
         const float curMasterGain = masterGainSmooth.getNextValue();
+        // Audit fix 2026-12-22 (P2): calib (5.0 ms) and t1/t2_trans
+        // (3.0 ms) are smoothed per sample; a step change now glides
+        // instead of jumping in one sample (see PluginProcessor.h).
+        const float curCalib      = calibSmooth.getNextValue();
+        const float curT1Trans    = t1TransSmooth.getNextValue();
+        const float curT2Trans    = t2TransSmooth.getNextValue();
 
         const float curBypGain    = bypGainSmooth.getNextValue();
         const float curBypPan     = bypPanSmooth.getNextValue();
@@ -556,7 +676,7 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
             pitchRes.f0Hz,
             pitchRes.voiced,
             shouldResetPitchState,
-            calibHz,
+            curCalib,
             tuneScale,
             tuneMidi,
             tuneChord,
@@ -566,7 +686,9 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
             latestMidiNote,
             curTuneSpeed,
             curNuance,
-            curAmount);
+            curAmount,
+            humanizePct,
+            noteTransPct);
 
         // Push decimated PitchPacket every 4 YIN hops (4 * 2.0 ms = 8.0 ms)
         if (hopTriggered)
@@ -598,16 +720,16 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         tone1Voice.processSample(
             nRef, nWrite, bpfRing, inputRingL, inputRingR,
             pitchRes.f0Hz, pitchRes.voiced, shouldResetPitchState,
-            targetRes.mCorrected + t1Trans + curT1Fine * 0.01f,
-            calibHz, curT1Shift, t1Presv, skipT1, allowNewGrains,
+            targetRes.mCorrected + curT1Trans + curT1Fine * 0.01f,
+            curCalib, curT1Shift, t1Presv, skipT1, allowNewGrains,
             t1SynthL, t1SynthR);
 
         float t2SynthL = 0.0f, t2SynthR = 0.0f;
         tone2Voice.processSample(
             nRef, nWrite, bpfRing, inputRingL, inputRingR,
             pitchRes.f0Hz, pitchRes.voiced, shouldResetPitchState,
-            targetRes.mCorrected + t2Trans + curT2Fine * 0.01f,
-            calibHz, curT2Shift, t2Presv, skipT2, allowNewGrains,
+            targetRes.mCorrected + curT2Trans + curT2Fine * 0.01f,
+            curCalib, curT2Shift, t2Presv, skipT2, allowNewGrains,
             t2SynthL, t2SynthR);
 
         // Unvoiced 3.0 ms protection: Tone 1 crossfades to clean dry @ n_ref; Tone 2 mutes to 0.0f
@@ -695,6 +817,15 @@ void SDTuneAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer
     const int numSamples        = buffer.getNumSamples();
     const int numInputChannels  = getTotalNumInputChannels();
     const int numOutputChannels = getTotalNumOutputChannels();
+
+    // Audit fix 2026-12-22 (P2): apply a latency_mode change while
+    // bypassed too, so the delay stays consistent on unbypass.
+    if (latencyModeParam != nullptr)
+    {
+        const int newMode = juce::jlimit(0, 2, static_cast<int>(std::lround(latencyModeParam->load())));
+        if (newMode != currentLatencyMode)
+            prepareToPlay(currentSampleRate, numSamples);
+    }
 
     if (numSamples == 0)
     {
@@ -837,6 +968,16 @@ void SDTuneAudioProcessor::applyFactoryPreset(int index, bool withGestures)
     currentProgramAtomic.store(idx, std::memory_order_relaxed);
     const auto& p = sdtune::kFactoryPresets[idx];
 
+    // Audit fix 2026-12-22 (P0/P1): key/scale lock. When ON (the
+    // default), a factory preset keeps the current 12-note scale mask
+    // instead of overwriting it with the preset's chromatic mask, so
+    // a Dorian (or other) scale survives a preset change. The lock
+    // covers only the 12 scale-note toggles: the preset's tune-mode
+    // switches (tune_scale / tune_midi / tune_chord) and all other
+    // parameters are still applied. When OFF, the preset overwrites
+    // the mask exactly as before this fix.
+    const bool scaleLocked = (scaleLockParam != nullptr && scaleLockParam->load() >= 0.5f);
+
     auto setParamValue = [this, withGestures](const char* id, float plainValue)
     {
         if (auto* param = apvts.getParameter(id))
@@ -857,8 +998,11 @@ void SDTuneAudioProcessor::applyFactoryPreset(int index, bool withGestures)
     setParamValue("tune_midi",  p.tuneMidi  ? 1.0f : 0.0f);
     setParamValue("tune_chord", p.tuneChord ? 1.0f : 0.0f);
 
-    for (size_t k = 0; k < 12; ++k)
-        setParamValue(sdtune::kScaleParamIds[k], p.scaleMask[k] ? 1.0f : 0.0f);
+    if (!scaleLocked)
+    {
+        for (size_t k = 0; k < 12; ++k)
+            setParamValue(sdtune::kScaleParamIds[k], p.scaleMask[k] ? 1.0f : 0.0f);
+    }
 
     setParamValue("master_vol", p.masterVol);
     setParamValue("byp_level",  p.bypLevel);
@@ -932,7 +1076,27 @@ void SDTuneAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
     if (xml != nullptr)
     {
         xml->setAttribute("currentProgram", currentProgramAtomic.load(std::memory_order_relaxed));
-        xml->setAttribute("schemaVersion", 1);
+        // Audit fix 2026-12-22 (P1): schemaVersion 2 persists the A/B
+        // slots (SD-Voice schemaVersion 2 pattern). The XML container
+        // is kept instead of SD-Voice's ValueTree::writeToStream, so
+        // v1 states keep loading through the same path and the
+        // missing / non-finite parameter repair test keeps working
+        // unchanged. SD-Tune stores only the *other* slot (the live
+        // APVTS state is the active slot), while SD-Voice stores both
+        // slots; the schemaVersion / slot-child / active-slot shape is
+        // the same, and v1 states load with an empty other slot.
+        xml->setAttribute("schemaVersion", 2);
+        xml->setAttribute("abActiveSlot", slotBActive ? 1 : 0);
+        if (otherSlotState.isValid())
+        {
+            std::unique_ptr<juce::XmlElement> slotXml(otherSlotState.createXml());
+            if (slotXml != nullptr)
+            {
+                auto* holder = new juce::XmlElement("ABSlotOther");
+                holder->addChildElement(slotXml.release());
+                xml->addChildElement(holder);
+            }
+        }
         copyXmlToBinary(*xml, destData);
     }
 }
@@ -946,6 +1110,28 @@ void SDTuneAudioProcessor::setStateInformation(const void* data, int sizeInBytes
         // it must not fail loading.
         const int progIdx = juce::jlimit(0, sdtune::kNumFactoryPresets - 1, xmlState->getIntAttribute("currentProgram", 0));
         currentProgramAtomic.store(progIdx, std::memory_order_relaxed);
+
+        // Audit fix 2026-12-22 (P1): extract the A/B slot before
+        // replaceState so the holder never becomes part of the live
+        // APVTS state (SD-Voice strips its ABSlotA/B holders the same
+        // way). v1 states have no ABSlotOther child: the other slot
+        // stays empty and slot A is active, which is exactly the
+        // pre-fix reset behaviour.
+        juce::ValueTree restoredOtherSlot;
+        if (auto* holder = xmlState->getChildByName("ABSlotOther"))
+        {
+            if (auto* slotEl = holder->getChildByName(apvts.state.getType()))
+            {
+                juce::ValueTree slot = juce::ValueTree::fromXml(*slotEl);
+                if (slot.isValid() && slot.hasType(apvts.state.getType()))
+                {
+                    sanitizeSlotStateTree(*this, slot);
+                    restoredOtherSlot = slot;
+                }
+            }
+            xmlState->removeChildElement(holder, true);
+        }
+        const bool restoredSlotBActive = xmlState->getBoolAttribute("abActiveSlot", false);
 
         apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
 
@@ -982,10 +1168,12 @@ void SDTuneAudioProcessor::setStateInformation(const void* data, int sizeInBytes
             }
         }
 
-        // A/B slot state belongs to the previous session; reset it so the
-        // A/B button cannot switch back to a stale state after loading.
-        otherSlotState = juce::ValueTree();
-        slotBActive = false;
+        // A/B slot state is restored from the saved state now. A state
+        // that claims slot B is active but carries no stored other slot
+        // (e.g. a hand-edited state) cannot swap anywhere, so it falls
+        // back to slot A.
+        otherSlotState = restoredOtherSlot;
+        slotBActive = restoredSlotBActive && otherSlotState.isValid();
     }
 }
 

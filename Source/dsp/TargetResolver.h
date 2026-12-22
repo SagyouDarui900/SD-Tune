@@ -28,6 +28,12 @@ struct TargetResolveResult
  *     4. Thru -> m_target = m_in
  * - First voiced sample after centralized 50 ms reset snaps m_core & m_track IIR states cleanly
  * - 6.0 Hz 1st-order LPF vibrato extraction + TuneSpeed portamento + Nuance + Amount blend
+ * - Note Transition (audit fix 2026-12-22, P2): a 0..200 ms glide applied
+ *   to the snapped target before the TuneSpeed tracker. At 0% the glide
+ *   is bypassed (mGlide == mTarget), so the pre-fix behaviour is kept.
+ * - Humanize (audit fix 2026-12-22, P2): on a sustained target note the
+ *   correction relaxes back toward the raw input pitch with a 0.5 s time
+ *   constant, scaled by the Humanize amount. At 0% there is no relaxation.
  */
 class TargetResolver
 {
@@ -52,6 +58,11 @@ public:
         mTrackPrev = 69.0;
         lastResult = { 69.0f, 69.0f, 69.0f, 0 };
         targetCacheValid = false;
+        // Note Transition glide and Humanize hold timer restart with
+        // the pitch state (see processSample).
+        mGlidePrev = 69.0;
+        prevMTargetForHold = 69.0f;
+        samplesSinceTargetChange = 0;
     }
 
     static uint8_t resolveActiveMode(bool tuneScale, bool tuneMidi, bool tuneChord, bool hasMidiNote) noexcept
@@ -117,7 +128,9 @@ public:
                                       int latestMidiNote,
                                       float tuneSpeedPct,
                                       float nuancePct,
-                                      float amountPct) noexcept
+                                      float amountPct,
+                                      float humanizePct,
+                                      float noteTransPct) noexcept
     {
         if (shouldResetPitchState)
             hasValidPitchState = false;
@@ -186,6 +199,23 @@ public:
             mCorePrev  = static_cast<double>(mIn);
             mTrackPrev = static_cast<double>(mTarget);
             hasValidPitchState = true;
+            // Fresh pitch state: the Note Transition glide restarts at
+            // the new target and the Humanize hold timer restarts.
+            mGlidePrev = static_cast<double>(mTarget);
+            samplesSinceTargetChange = 0;
+            prevMTargetForHold = mTarget;
+        }
+        else if (std::abs(mTarget - prevMTargetForHold) >= 0.5f)
+        {
+            // The snapped target moved to another note: restart the
+            // Humanize hold timer. The glide keeps its state so the
+            // transition from the previous note glides smoothly.
+            samplesSinceTargetChange = 0;
+            prevMTargetForHold = mTarget;
+        }
+        else
+        {
+            ++samplesSinceTargetChange;
         }
 
         // 1. 6.0 Hz LPF skeleton trajectory & vibrato separation
@@ -193,9 +223,22 @@ public:
         mCorePrev = mCore;
         const double deltaVib = static_cast<double>(mIn) - mCore;
 
+        // 1b. Note Transition glide (P2): the TuneSpeed tracker below
+        // follows mGlide instead of mTarget. At 0% the glide is a
+        // pass-through, so mGlide == mTarget exactly.
+        const double noteTransRatio = std::clamp(static_cast<double>(noteTransPct) * 0.01, 0.0, 1.0);
+        double mGlide = static_cast<double>(mTarget);
+        if (noteTransRatio > 0.0)
+        {
+            const double tauMs = 200.0 * noteTransRatio;
+            const double glideAlpha = std::exp(-1.0 / (tauMs * 0.001 * sampleRate));
+            mGlide = glideAlpha * mGlidePrev + (1.0 - glideAlpha) * static_cast<double>(mTarget);
+        }
+        mGlidePrev = mGlide;
+
         // 2. TuneSpeed target tracking IIR
         const double s = std::clamp(static_cast<double>(tuneSpeedPct) * 0.01, 0.0, 1.0);
-        double mTrack = static_cast<double>(mTarget);
+        double mTrack = mGlide;
         if (s < 0.999)
         {
             if (std::abs(s - lastCachedSpeed) > 1.0e-7)
@@ -204,15 +247,25 @@ public:
                 cachedTuneAlpha = std::exp(-1.0 / (tauMs * 0.001 * sampleRate));
                 lastCachedSpeed = s;
             }
-            mTrack = cachedTuneAlpha * mTrackPrev + (1.0 - cachedTuneAlpha) * static_cast<double>(mTarget);
+            mTrack = cachedTuneAlpha * mTrackPrev + (1.0 - cachedTuneAlpha) * mGlide;
         }
         mTrackPrev = mTrack;
 
-        // 3. Nuance vibrato re-injection & Amount blend
+        // 3. Nuance vibrato re-injection & Amount blend, with Humanize
+        // relaxation (P2): on a sustained target note the correction
+        // eases back toward the raw input pitch with a 0.5 s time
+        // constant. At 0% relax == 0 and the formula is unchanged.
         const double nuanceRatio = std::clamp(static_cast<double>(nuancePct) * 0.01, 0.0, 1.0);
         const double amountRatio = std::clamp(static_cast<double>(amountPct) * 0.01, 0.0, 1.0);
+        const double humanizeRatio = std::clamp(static_cast<double>(humanizePct) * 0.01, 0.0, 1.0);
+        double relax = 0.0;
+        if (humanizeRatio > 0.0)
+        {
+            const double holdSec = static_cast<double>(samplesSinceTargetChange) / sampleRate;
+            relax = humanizeRatio * (1.0 - std::exp(-holdSec / 0.5));
+        }
         const double mSmoothed   = mTrack + (1.0 - nuanceRatio) * deltaVib;
-        const double mCorrected  = static_cast<double>(mIn) + amountRatio * (mSmoothed - static_cast<double>(mIn));
+        const double mCorrected  = static_cast<double>(mIn) + amountRatio * (1.0 - relax) * (mSmoothed - static_cast<double>(mIn));
 
         lastResult.mIn        = mIn;
         lastResult.mTarget    = mTarget;
@@ -232,6 +285,12 @@ private:
     bool   hasValidPitchState = false;
     double mCorePrev          = 69.0;
     double mTrackPrev         = 69.0;
+
+    // P2 (audit fix 2026-12-22): Note Transition glide state and
+    // Humanize hold timer (see processSample steps 1b and 3).
+    double mGlidePrev = 69.0;
+    float  prevMTargetForHold = 69.0f;
+    int    samplesSinceTargetChange = 0;
 
     // M2: cached mIn / mTarget (pure functions of the inputs below).
     bool   targetCacheValid = false;

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SDTune VERSION 1.0.12)
+project(SDTune VERSION 1.1.0)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,7 +11,7 @@ add_subdirectory(JUCE)
 
 juce_add_plugin(SDTune
     COMPANY_NAME "SD-Audio"
-    PLUGIN_MANUFACTURER_CODE Sdau
+    PLUGIN_MANUFACTURER_CODE SgDr
     PLUGIN_CODE Sdtn
     FORMATS VST3
     PRODUCT_NAME "SD-Tune"

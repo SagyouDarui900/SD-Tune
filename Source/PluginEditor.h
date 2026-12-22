@@ -293,6 +293,12 @@ private:
     sdtune::PitchVisualizer visualizer;
     sdtune::CalibControl calibControl;
 
+    // Audit fix 2026-12-22 (P2): latency mode cycler in the sidebar,
+    // replacing the static "16.0 ms PDC" micro-tag. Click cycles
+    // 16 -> 8 -> 4 ms; switching re-initialises the DSP.
+    juce::TextButton latencyButton { "LAT 16 ms" };
+    void updateLatencyButtonText();
+
     // Top-right 6 Factory Preset Pills (short labels; full names in tooltips)
     std::array<juce::TextButton, sdtune::kNumFactoryPresets> presetButtons;
     int lastPresetIdx = 0;
@@ -310,6 +316,11 @@ private:
     std::array<juce::TextButton, 12> scaleNoteButtons;
     std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>, 12> scaleNoteAttachments;
     juce::TextButton scalePresetButton { "SCALE PRESET" };
+    // Audit fix 2026-12-22 (P0/P1): key/scale lock toggle next to
+    // SCALE PRESET. ON (default) keeps the current scale mask when a
+    // factory preset is applied.
+    juce::TextButton scaleLockButton { "LOCK" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> scaleLockAttachment;
     juce::TextButton tuneScaleButton   { "SCALE" };
     juce::TextButton tuneMidiButton    { "MIDI" };
     juce::TextButton tuneChordButton   { "CHORD" };

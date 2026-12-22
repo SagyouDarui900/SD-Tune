@@ -87,7 +87,10 @@ public:
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.016; }
+    double getTailLengthSeconds() const override
+    {
+        return static_cast<double>(currentLatencySamples) / currentSampleRate;
+    }
 
     int getNumPrograms() override;
     int getCurrentProgram() override;
@@ -109,6 +112,17 @@ public:
 
     bool isIdleSilent() const noexcept { return isIdleSilentAtomic.load(std::memory_order_acquire); }
     int getLatencySamplesReported() const noexcept { return currentLatencySamples; }
+    // Latency mode: 0 = 16 ms (default), 1 = 8 ms, 2 = 4 ms.
+    // The value is the latency_mode parameter index.
+    int getLatencyMode() const noexcept { return currentLatencyMode; }
+    static double latencyMsForMode(int mode) noexcept
+    {
+        return (mode == 1) ? 8.0 : (mode == 2) ? 4.0 : 16.0;
+    }
+    static int latencySamplesForMode(int mode, double sampleRate) noexcept
+    {
+        return std::max(64, static_cast<int>(std::round(sampleRate * (latencyMsForMode(mode) * 0.001))));
+    }
 
     sdtune::PitchPacket getLatestTelemetryPacket() const noexcept
     {
@@ -155,37 +169,56 @@ private:
 
     juce::AudioProcessorValueTreeState apvts;
 
-    // 34 APVTS raw pointers (lock-free audio-thread reads)
+    // 38 APVTS raw pointers (lock-free audio-thread reads)
     std::atomic<float>* tuneSpeedParam = nullptr;
     std::atomic<float>* nuanceParam    = nullptr;
     std::atomic<float>* amountParam    = nullptr;
-    // IMPORTANT: calib, t1_trans, t2_trans MUST be read immediately without SmoothedValue!
-    std::atomic<float>* calibImmediateParam   = nullptr;
+    // Audit fix 2026-12-22 (P2): calib, t1_trans and t2_trans are now
+    // smoothed (5.0 ms / 3.0 ms) instead of read immediately. The old
+    // immediate read made abrupt automation / preset jumps click: a
+    // calib step moves m_in and the PSOLA target period at once, and a
+    // t1/t2_trans step moves the voice target by whole semitones at
+    // once. The ramps are short enough that steady-state tracking is
+    // unchanged; only a step change now glides over a few ms instead
+    // of jumping in one sample.
+    std::atomic<float>* calibParam           = nullptr;
     std::atomic<float>* tuneScaleParam        = nullptr;
     std::atomic<float>* tuneMidiParam         = nullptr;
     std::atomic<float>* tuneChordParam        = nullptr;
     std::array<std::atomic<float>*, 12> scaleNoteParams {};
     std::atomic<float>* masterVolParam        = nullptr;
 
+    // Audit fix 2026-12-22: key/scale lock (P0/P1), Humanize /
+    // Note Transition and latency mode (P2).
+    std::atomic<float>* scaleLockParam   = nullptr;
+    std::atomic<float>* humanizeParam    = nullptr;
+    std::atomic<float>* noteTransParam   = nullptr;
+    std::atomic<float>* latencyModeParam = nullptr;
+
     std::atomic<float>* bypLevelParam         = nullptr;
     std::atomic<float>* bypPanParam           = nullptr;
     std::atomic<float>* t1LevelParam          = nullptr;
     std::atomic<float>* t1PanParam            = nullptr;
-    std::atomic<float>* t1TransImmediateParam = nullptr;
+    std::atomic<float>* t1TransParam          = nullptr;
     std::atomic<float>* t1FineParam           = nullptr;
     std::atomic<float>* t1ShiftParam          = nullptr;
     std::atomic<float>* t1PresvParam          = nullptr;
     std::atomic<float>* t2LevelParam          = nullptr;
     std::atomic<float>* t2PanParam            = nullptr;
-    std::atomic<float>* t2TransImmediateParam = nullptr;
+    std::atomic<float>* t2TransParam          = nullptr;
     std::atomic<float>* t2FineParam           = nullptr;
     std::atomic<float>* t2ShiftParam          = nullptr;
     std::atomic<float>* t2PresvParam          = nullptr;
 
-    // 5.0 ms SmoothedValues for continuous parameters (excluding calib, t1_trans, t2_trans)
+    // 5.0 ms SmoothedValues for continuous parameters. Audit fix
+    // 2026-12-22 (P2): calib joins this set (5.0 ms) and t1/t2_trans
+    // get their own 3.0 ms ramps (see the calibParam comment above).
     juce::SmoothedValue<float> tuneSpeedSmooth;
     juce::SmoothedValue<float> nuanceSmooth;
     juce::SmoothedValue<float> amountSmooth;
+    juce::SmoothedValue<float> calibSmooth;
+    juce::SmoothedValue<float> t1TransSmooth;
+    juce::SmoothedValue<float> t2TransSmooth;
     juce::SmoothedValue<float> masterGainSmooth;
     juce::SmoothedValue<float> bypGainSmooth;
     juce::SmoothedValue<float> bypPanSmooth;
@@ -219,6 +252,12 @@ private:
 
     double  currentSampleRate         = 48000.0;
     int     currentLatencySamples     = 768;
+    // Audit fix 2026-12-22 (P2): latency mode, 0 = 16 ms (default),
+    // 1 = 8 ms, 2 = 4 ms. prepareToPlay() derives
+    // currentLatencySamples from this; a mode change during
+    // processBlock() re-runs prepareToPlay() (DSP re-init, brief
+    // dropout) so the host re-compensates to the new delay.
+    int     currentLatencyMode        = 0;
     int64_t totalSamplesWritten       = 0;
 
     // Centralized unvoiced/silence state machine (50.0 ms reset threshold + 3.0 ms crossfade)

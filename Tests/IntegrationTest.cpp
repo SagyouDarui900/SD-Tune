@@ -1,8 +1,10 @@
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <tuple>
 #include <vector>
 
 #include "../Source/PluginProcessor.h"
@@ -28,12 +30,12 @@ void setParam(SDTuneAudioProcessor& proc, const char* id, float plainVal)
     p->setValueNotifyingHost(p->convertTo0to1(plainVal));
 }
 
-void test34ParamsAndDefaults()
+void test38ParamsAndDefaults()
 {
     SDTuneAudioProcessor proc;
     auto& apvts = proc.getAPVTS();
 
-    const char* expectedIds[34] = {
+    const char* expectedIds[38] = {
         "tune_speed", "nuance", "amount", "calib",
         "tune_scale", "tune_midi", "tune_chord",
         "scale_c", "scale_cs", "scale_d", "scale_ds", "scale_e", "scale_f",
@@ -41,7 +43,9 @@ void test34ParamsAndDefaults()
         "master_vol",
         "byp_level", "byp_pan",
         "t1_level", "t1_pan", "t1_trans", "t1_fine", "t1_shift", "t1_presv",
-        "t2_level", "t2_pan", "t2_trans", "t2_fine", "t2_shift", "t2_presv"
+        "t2_level", "t2_pan", "t2_trans", "t2_fine", "t2_shift", "t2_presv",
+        // Audit fix 2026-12-22 (P0/P1/P2)
+        "scale_lock", "humanize", "note_trans", "latency_mode"
     };
 
     for (const char* id : expectedIds)
@@ -51,8 +55,15 @@ void test34ParamsAndDefaults()
     CHECK(proc.getNumPrograms() == 6);
     CHECK(std::abs(proc.getTailLengthSeconds() - 0.016) < 1e-6);
 
+    // Audit fix defaults: scale lock ON, Humanize / Note Transition off,
+    // latency 16 ms.
+    CHECK(proc.getAPVTS().getRawParameterValue("scale_lock")->load() >= 0.5f);
+    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("humanize")->load()) < 1e-6f);
+    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("note_trans")->load()) < 1e-6f);
+    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("latency_mode")->load()) < 1e-6f);
+
     static_assert(sizeof(sdtune::PitchPacket) == 20, "PitchPacket must be 20 bytes");
-    std::cout << "  [OK] 34 APVTS params, MIDI, presets, and PitchPacket size verified\n";
+    std::cout << "  [OK] 38 APVTS params, MIDI, presets, and PitchPacket size verified\n";
 }
 
 void testPdcAlignmentAcrossBlockSizes()
@@ -552,6 +563,337 @@ void testNonFiniteInputRecovery()
 
     std::cout << "  [OK] NaN/Inf input recovery: finite, non-silent output and pitch detection restored\n";
 }
+
+// Audit fix 2026-12-22 (P0/P1): key/scale lock. With the lock ON
+// (default) a factory preset keeps the current scale mask; with the
+// lock OFF the preset overwrites it with chromatic, as before.
+// Pre-fix code has no scale_lock parameter, so this test fails there
+// at the parameter lookup.
+void testScaleLockPresetApply()
+{
+    auto readMask = [](SDTuneAudioProcessor& proc)
+    {
+        std::array<bool, 12> mask {};
+        for (size_t k = 0; k < 12; ++k)
+            mask[k] = (proc.getAPVTS().getRawParameterValue(sdtune::kScaleParamIds[k])->load() >= 0.5f);
+        return mask;
+    };
+
+    SDTuneAudioProcessor proc;
+    CHECK(proc.getAPVTS().getParameter("scale_lock") != nullptr);
+
+    // Dorian on C (preset 9, root 0).
+    proc.applyScalePresetTransaction(9, 0);
+    const auto dorian = readMask(proc);
+    const std::array<bool, 12> expDorian = { true, false, true, true, false, true, false, true, false, true, true, false };
+    CHECK(dorian == expDorian);
+
+    // Lock ON (default): host-driven program change keeps Dorian.
+    proc.setCurrentProgram(1); // KEROVEE HARD (chromatic mask)
+    CHECK(readMask(proc) == expDorian);
+
+    // Lock ON: UI-initiated application keeps Dorian too.
+    proc.applyFactoryPresetFromUi(2); // NATURAL VOCAL
+    CHECK(readMask(proc) == expDorian);
+
+    // Lock OFF: the preset overwrites the mask with chromatic.
+    setParam(proc, "scale_lock", 0.0f);
+    proc.setCurrentProgram(1);
+    const auto chrom = readMask(proc);
+    for (bool b : chrom) CHECK(b);
+
+    std::cout << "  [OK] Scale lock ON keeps Dorian across presets; OFF overwrites with chromatic\n";
+}
+
+// Audit fix 2026-12-22 (P1): A/B slots persist in the saved state
+// (schemaVersion 2). A v1 state (no ABSlotOther child) loads with an
+// empty other slot and slot A active, as before the fix.
+void testABSlotPersistence()
+{
+    SDTuneAudioProcessor proc1;
+    setParam(proc1, "t2_shift", 1.5f);
+    proc1.toggleAB(); // first switch: seeds the other slot with the current state, stays on A values
+    CHECK(proc1.isSlotBActive());
+    setParam(proc1, "t2_shift", 3.0f); // now editing slot B
+
+    juce::MemoryBlock state;
+    proc1.getStateInformation(state);
+
+    SDTuneAudioProcessor proc2;
+    proc2.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+    CHECK(proc2.isSlotBActive());
+    CHECK(std::abs(proc2.getAPVTS().getRawParameterValue("t2_shift")->load() - 3.0f) < 0.01f);
+    proc2.toggleAB();
+    CHECK(!proc2.isSlotBActive());
+    CHECK(std::abs(proc2.getAPVTS().getRawParameterValue("t2_shift")->load() - 1.5f) < 0.01f);
+
+    // v1 compatibility: a state without the A/B child loads normally
+    // with an empty other slot (toggle seeds from the current state).
+    auto xml = juce::AudioProcessor::getXmlFromBinary(state.getData(), static_cast<int>(state.getSize()));
+    CHECK(xml != nullptr);
+    CHECK(xml->getIntAttribute("schemaVersion", 0) == 2);
+    xml->setAttribute("schemaVersion", 1);
+    for (int i = xml->getNumChildElements() - 1; i >= 0; --i)
+    {
+        auto* child = xml->getChildElement(i);
+        if (child != nullptr && child->hasTagName("ABSlotOther"))
+            xml->removeChildElement(child, true);
+    }
+    xml->removeAttribute("abActiveSlot");
+    juce::MemoryBlock v1State;
+    juce::AudioProcessor::copyXmlToBinary(*xml, v1State);
+
+    SDTuneAudioProcessor proc3;
+    setParam(proc3, "t2_shift", 3.0f);
+    proc3.setStateInformation(v1State.getData(), static_cast<int>(v1State.getSize()));
+    CHECK(!proc3.isSlotBActive());
+    CHECK(std::abs(proc3.getAPVTS().getRawParameterValue("t2_shift")->load() - 3.0f) < 0.01f);
+    proc3.toggleAB(); // seeds the other slot from the current state
+    CHECK(proc3.isSlotBActive());
+    CHECK(std::abs(proc3.getAPVTS().getRawParameterValue("t2_shift")->load() - 3.0f) < 0.01f);
+
+    std::cout << "  [OK] A/B slots persist across save/load (schemaVersion 2); v1 states load with empty slots\n";
+}
+
+// Audit fix 2026-12-22 (P2): latency modes 16 / 8 / 4 ms. The
+// reported PDC, the tail length and the detected pitch must follow
+// the mode; a mid-stream mode switch re-initialises the DSP at the
+// new delay. The output pitch is estimated from zero crossings over
+// the last 0.25 s and printed per mode for the report.
+void testLatencyModes()
+{
+    const int expectedLatency[3] = { 768, 384, 192 };
+    const double expectedSeconds[3] = { 0.016, 0.008, 0.004 };
+
+    auto runTone = [](SDTuneAudioProcessor& proc, double freqHz, double seconds, float* outRms, double* outF0)
+    {
+        juce::AudioBuffer<float> buf(2, 256);
+        juce::MidiBuffer midi;
+        double phase = 0.0;
+        const double inc = kTwoPi * freqHz / 48000.0;
+        const int total = static_cast<int>(48000.0 * seconds);
+        double sumSq = 0.0;
+        int tailCount = 0;
+        int crossings = 0;
+        float prev = 0.0f;
+        bool first = true;
+        for (int done = 0; done < total; done += 256)
+        {
+            for (int i = 0; i < 256; ++i)
+            {
+                const float v = static_cast<float>(0.5 * std::sin(phase));
+                buf.setSample(0, i, v);
+                buf.setSample(1, i, v);
+                phase += inc;
+            }
+            proc.processBlock(buf, midi);
+            for (int i = 0; i < 256; ++i)
+            {
+                const float o = buf.getSample(0, i);
+                if (done + i >= total - 12000)
+                {
+                    sumSq += static_cast<double>(o) * o;
+                    ++tailCount;
+                    if (!first && ((prev < 0.0f && o >= 0.0f) || (prev >= 0.0f && o < 0.0f)))
+                        ++crossings;
+                    prev = o;
+                    first = false;
+                }
+            }
+        }
+        if (outRms != nullptr) *outRms = static_cast<float>(std::sqrt(sumSq / std::max(1, tailCount)));
+        if (outF0 != nullptr) *outF0 = static_cast<double>(crossings) / 2.0 / 0.25;
+    };
+
+    for (int mode = 0; mode < 3; ++mode)
+    {
+        SDTuneAudioProcessor proc;
+        setParam(proc, "latency_mode", static_cast<float>(mode));
+        proc.prepareToPlay(48000.0, 256);
+        CHECK(proc.getLatencySamples() == expectedLatency[mode]);
+        CHECK(proc.getLatencySamplesReported() == expectedLatency[mode]);
+        CHECK(std::abs(proc.getTailLengthSeconds() - expectedSeconds[mode]) < 1e-6);
+
+        setParam(proc, "tune_speed", 100.0f);
+        setParam(proc, "t1_level", 0.0f);
+        setParam(proc, "t2_level", -60.0f);
+        setParam(proc, "byp_level", -60.0f);
+
+        float rms = 0.0f;
+        double f0Est = 0.0;
+        runTone(proc, 440.0, 0.6, &rms, &f0Est);
+        const auto pkt = proc.getLatestTelemetryPacket();
+        CHECK(pkt.voiced == 1);
+        CHECK(std::abs(pkt.pitchInMidi - 69.0f) < 0.1f);
+        CHECK(rms > 0.05f);
+        std::cout << "  [MEASURE] latency mode " << mode << " (" << (16 >> mode)
+                  << " ms): 440 Hz output RMS " << rms << ", zero-crossing f0 " << f0Est << " Hz\n";
+    }
+
+    // Mid-stream switch: 16 ms -> 8 ms re-initialises at the new delay.
+    {
+        SDTuneAudioProcessor proc;
+        proc.prepareToPlay(48000.0, 256);
+        CHECK(proc.getLatencySamples() == 768);
+        setParam(proc, "tune_speed", 100.0f);
+        setParam(proc, "t1_level", 0.0f);
+        setParam(proc, "t2_level", -60.0f);
+        setParam(proc, "byp_level", -60.0f);
+        float rms = 0.0f;
+        runTone(proc, 440.0, 0.3, &rms, nullptr);
+        setParam(proc, "latency_mode", 1.0f);
+        juce::AudioBuffer<float> buf(2, 256);
+        juce::MidiBuffer midi;
+        buf.clear();
+        proc.processBlock(buf, midi);
+        CHECK(proc.getLatencySamples() == 384);
+        runTone(proc, 440.0, 0.5, &rms, nullptr);
+        const auto pkt = proc.getLatestTelemetryPacket();
+        CHECK(pkt.voiced == 1);
+        CHECK(std::abs(pkt.pitchInMidi - 69.0f) < 0.1f);
+    }
+
+    // Low notes per mode (detection + output). The 4 ms epoch window
+    // collapses below ~255 Hz, so the 110 Hz output numbers are
+    // printed for the report; only detection and non-silence are
+    // asserted there.
+    for (int mode = 0; mode < 3; ++mode)
+    {
+        SDTuneAudioProcessor proc;
+        setParam(proc, "latency_mode", static_cast<float>(mode));
+        proc.prepareToPlay(48000.0, 256);
+        setParam(proc, "tune_speed", 100.0f);
+        setParam(proc, "t1_level", 0.0f);
+        setParam(proc, "t2_level", -60.0f);
+        setParam(proc, "byp_level", -60.0f);
+        float rms = 0.0f;
+        double f0Est = 0.0;
+        runTone(proc, 110.0, 0.8, &rms, &f0Est);
+        const auto pkt = proc.getLatestTelemetryPacket();
+        CHECK(pkt.voiced == 1);
+        CHECK(std::abs(pkt.pitchInMidi - 45.0f) < 0.1f);
+        CHECK(rms > 0.05f);
+        std::cout << "  [MEASURE] latency mode " << mode << " (" << (16 >> mode)
+                  << " ms): 110 Hz output RMS " << rms << ", zero-crossing f0 " << f0Est << " Hz\n";
+    }
+
+    std::cout << "  [OK] Latency modes report 768/384/192 samples, switch mid-stream, and detect 440/110 Hz\n";
+}
+
+// Audit fix 2026-12-22 (P2): calib (5.0 ms) and t1/t2_trans (3.0 ms)
+// are smoothed, so a step change glides instead of jumping in one
+// sample. The metric is the largest sample-to-sample output jump in
+// the 10 ms after the step, relative to the steady-state jump before
+// it. Pre-fix code steps in one sample, so this test fails there.
+void testCalibAndTransSmoothing()
+{
+    auto measureStep = [](const char* paramId, float newValue)
+    {
+        SDTuneAudioProcessor proc;
+        proc.prepareToPlay(48000.0, 256);
+        setParam(proc, "tune_speed", 100.0f);
+        setParam(proc, "nuance", 100.0f);
+        setParam(proc, "amount", 100.0f);
+        setParam(proc, "t1_level", 0.0f);
+        setParam(proc, "t2_level", -60.0f);
+        setParam(proc, "byp_level", -60.0f);
+
+        juce::AudioBuffer<float> buf(2, 256);
+        juce::MidiBuffer midi;
+        double phase = 0.0;
+        const double inc = kTwoPi * 440.0 / 48000.0;
+        auto runBlock = [&]()
+        {
+            for (int i = 0; i < 256; ++i)
+            {
+                const float v = static_cast<float>(0.5 * std::sin(phase));
+                buf.setSample(0, i, v);
+                buf.setSample(1, i, v);
+                phase += inc;
+            }
+            proc.processBlock(buf, midi);
+        };
+        auto maxDelta = [&](int blocks)
+        {
+            float prev = buf.getSample(0, 255);
+            float m = 0.0f;
+            for (int b = 0; b < blocks; ++b)
+            {
+                runBlock();
+                for (int i = 0; i < 256; ++i)
+                {
+                    const float o = buf.getSample(0, i);
+                    m = std::max(m, std::abs(o - prev));
+                    prev = o;
+                }
+            }
+            return m;
+        };
+
+        for (int b = 0; b < 100; ++b) // 0.53 s settle (past the 16 ms PDC + detection)
+            runBlock();
+        const float baseline = maxDelta(20); // steady-state jump, ~0.1 s
+
+        setParam(proc, paramId, newValue);
+
+        // Capture the first ~10.7 ms after the step and measure the
+        // upward zero-crossing intervals: with the 3.0 ms ramp the
+        // output period glides from the old value, without it the
+        // period jumps in one sample (audit fix 2026-12-22, P2).
+        std::vector<float> post;
+        post.reserve(512);
+        float prev = buf.getSample(0, 255);
+        float afterStep = 0.0f;
+        for (int b = 0; b < 2; ++b)
+        {
+            runBlock();
+            for (int i = 0; i < 256; ++i)
+            {
+                const float o = buf.getSample(0, i);
+                afterStep = std::max(afterStep, std::abs(o - prev));
+                prev = o;
+                post.push_back(o);
+            }
+        }
+        std::vector<double> intervals;
+        int lastCross = -1;
+        for (size_t i = 1; i < post.size(); ++i)
+        {
+            if (post[i - 1] < 0.0f && post[i] >= 0.0f)
+            {
+                if (lastCross >= 0)
+                    intervals.push_back(static_cast<double>(i) - static_cast<double>(lastCross));
+                lastCross = static_cast<int>(i);
+            }
+        }
+        return std::tuple<float, float, std::vector<double>>(baseline, afterStep, intervals);
+    };
+
+    const auto trans = measureStep("t1_trans", 12.0f);
+    std::cout << "  [MEASURE] t1_trans 0 -> +12 st: steady max|d| " << std::get<0>(trans)
+              << ", post-step max|d| " << std::get<1>(trans) << "\n";
+    CHECK(std::get<1>(trans) < 6.0f * std::get<0>(trans));
+    std::cout << "  [MEASURE] t1_trans post-step zero-crossing intervals:";
+    for (size_t i = 0; i < std::min<size_t>(std::get<2>(trans).size(), 8); ++i)
+        std::cout << " " << std::get<2>(trans)[i];
+    std::cout << " samples (880 Hz = 54.5, 440 Hz = 109.1)\n";
+    // The 3.0 ms ramp makes the period glide: measured on
+    // 2026-12-22, the second full interval after the step is 74
+    // samples with the ramp and 63 samples with the pre-fix
+    // immediate step (the first interval is 108 in both cases: the
+    // grain already in flight completes at the old period). The
+    // max|d| bound above does not discriminate (0.02038 post-fix vs
+    // 0.02032 pre-fix); the period glide does.
+    CHECK(std::get<2>(trans).size() >= 2);
+    CHECK(std::get<2>(trans)[1] > 68.0);
+
+    const auto calib = measureStep("calib", 450.0f);
+    std::cout << "  [MEASURE] calib 440 -> 450 Hz: steady max|d| " << std::get<0>(calib)
+              << ", post-step max|d| " << std::get<1>(calib) << "\n";
+    CHECK(std::get<1>(calib) < 6.0f * std::get<0>(calib));
+
+    std::cout << "  [OK] calib / t1_trans steps stay within 6x the steady-state sample jump; t1_trans period glides\n";
+}
 } // namespace
 
 int main()
@@ -559,7 +901,7 @@ int main()
     juce::ScopedJuceInitialiser_GUI juceInit;
 
     std::cout << "Running IntegrationTest...\n";
-    test34ParamsAndDefaults();
+    test38ParamsAndDefaults();
     testPdcAlignmentAcrossBlockSizes();
     testStartupZeroPitchJumpAndCrossfade();
     testMidiLastNoteAndAllNotesOff();
@@ -568,6 +910,10 @@ int main()
     testStateAndPresetsAndScaleTransaction();
     testStateMissingParameterRepair();
     testNonFiniteInputRecovery();
+    testScaleLockPresetApply();
+    testABSlotPersistence();
+    testLatencyModes();
+    testCalibAndTransSmoothing();
 
     std::cout << "All IntegrationTest checks PASSED.\n";
     return 0;
