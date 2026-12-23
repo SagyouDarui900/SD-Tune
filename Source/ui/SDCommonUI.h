@@ -2,7 +2,8 @@
 
 // ============================================================================
 // SDCommonUI.h -- shared UI geometry, palette and knob drawing for the
-// SD-Series plug-ins (SD-EQ, SD-Tune, SD-Duck, SD-Verb, SD-Blast).
+// SD-Series plug-ins (SD-EQ, SD-Tune, SD-Duck, SD-Verb, SD-Blast,
+// SD-Voice).
 //
 // This file is the single source of truth. It is copied into each plug-in
 // repository by sync.sh; do not edit the copies. Edit this file and re-run
@@ -11,7 +12,7 @@
 // Header-only, no BinaryData dependency: font typefaces stay in each
 // plug-in's RetroLookAndFeel. Compiles with JUCE 8.0.6 and 8.0.9.
 //
-// Drawing rules (shared by all five plug-ins):
+// Drawing rules (shared by all six plug-ins):
 //  - One uniform scale sc = min(scaleX, scaleY) for decoration geometry
 //    and stroke widths, so 45-degree lines keep dx == dy and hexagons
 //    keep their aspect ratio at any window size.
@@ -41,7 +42,7 @@ namespace sd::ui
 {
 
 // ---------------------------------------------------------------------------
-// Palette (fixed Light / Orange; identical values in all five plug-ins).
+// Palette (fixed Light / Orange; identical values in all six plug-ins).
 // postFill / grMid / grHigh are visualizer-only meaning colours used by
 // SD-Duck and SD-Blast; they are part of the shared palette so every
 // plug-in sees the same values.
@@ -607,7 +608,12 @@ inline constexpr float kKnobInnerRingWidth  = 1.5f;  // x unit
 inline constexpr float kKnobCentreDotRadius = 1.8f;  // x unit
 inline constexpr float kKnobPointerWidth    = 1.6f;  // x unit
 inline constexpr float kKnobPointerInset    = 1.5f;  // pointer ends at ir - 1.5 * unit
-inline constexpr float kKnobLitThreshold    = 0.01f; // dot lit tolerance (radians unipolar, position bipolar)
+// Dot lit tolerance, split by unit (review 4.4-(c)): the unipolar
+// comparison is in radians, the bipolar comparison in normalised
+// position (0..1). Both keep the former shared value 0.01f, so the
+// lit boundaries are unchanged; only the unit mix is removed.
+inline constexpr float kKnobLitThresholdRad = 0.01f; // radians (unipolar)
+inline constexpr float kKnobLitThresholdPos = 0.01f; // normalised position (bipolar)
 inline constexpr float kKnobArcThreshold    = 0.005f; // min |pos - origin| to draw the value arc
 // Bipolar centre marker: a radial tick at the bipolarCenter angle,
 // running from just outside the arc (arc radius + 1.8 * unit; the arc
@@ -675,13 +681,13 @@ inline void drawKnob(juce::Graphics& g, juce::Rectangle<float> bounds,
         bool reached = false;
         if (bipolar)
         {
-            const float lo = std::min(center, sliderPosProportional) - kKnobLitThreshold;
-            const float hi = std::max(center, sliderPosProportional) + kKnobLitThreshold;
+            const float lo = std::min(center, sliderPosProportional) - kKnobLitThresholdPos;
+            const float hi = std::max(center, sliderPosProportional) + kKnobLitThresholdPos;
             reached = (t >= lo && t <= hi);
         }
         else
         {
-            reached = dotAngle <= ang + kKnobLitThreshold;
+            reached = dotAngle <= ang + kKnobLitThresholdRad;
         }
 
         g.setColour(enabled && reached ? p.mainAccent : p.borderLine);
@@ -717,7 +723,14 @@ inline void drawKnob(juce::Graphics& g, juce::Rectangle<float> bounds,
         const float sinMid = std::sin(midAngle);
         const float cosMid = std::cos(midAngle);
         const float rIn  = r + kKnobBipolarMarkerInnerOffset * unit;
-        const float rOut = dotR + kKnobBipolarMarkerOuterOffset * unit;
+        // Cap the marker tip at the draw bounds (review 2.5): without
+        // the cap, rOut = dotR + 2.6 * unit = 22.1 px on a 44 px knob
+        // overruns the 22.0 px boundary radius by 0.1 px (visible only
+        // at 125% display scale, where the snapped centre sits at
+        // exactly 22.0). The stroke is butt-capped, so ending the
+        // centreline at the boundary keeps the tip inside.
+        const float rOut = std::min(dotR + kKnobBipolarMarkerOuterOffset * unit,
+                                    minDim * 0.5f);
         juce::Path marker;
         marker.startNewSubPath(cx + sinMid * rIn, cy - cosMid * rIn);
         marker.lineTo(cx + sinMid * rOut, cy - cosMid * rOut);

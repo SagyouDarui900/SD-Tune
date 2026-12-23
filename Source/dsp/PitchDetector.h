@@ -187,56 +187,66 @@ public:
     int getLatencySamples() const noexcept { return latencySamples; }
 
 private:
-    struct Biquad
+    // BiquadT is shared by the four pre-filters. hpf50 uses the double
+    // instantiation (BiquadD) as a preventive change: the verification
+    // (2026-12-23, P1-4) measured the float-vs-double response deviation
+    // at 192 kHz / 50 Hz as at most 0.02 dB (20 Hz), 0.00 dB at 50 Hz and
+    // above, so an audible effect is not established. The other three
+    // stages stay float so the BPF signal feeding YIN is unchanged.
+    template <typename T>
+    struct BiquadT
     {
-        // L1: float state/coefficients. The cutoffs (50 Hz, 1800 Hz, 4000 Hz)
-        // keep ample precision in float for a pitch-detector pre-filter.
-        float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-        float z1 = 0.0f, z2 = 0.0f;
+        T b0 = T(1.0), b1 = T(0.0), b2 = T(0.0), a1 = T(0.0), a2 = T(0.0);
+        T z1 = T(0.0), z2 = T(0.0);
 
-        void reset() noexcept { z1 = 0.0f; z2 = 0.0f; }
+        void reset() noexcept { z1 = T(0.0); z2 = T(0.0); }
 
-        void setLowPass(double sr, double freqHz, float q = 0.70710678118654752440f) noexcept
+        void setLowPass(double sr, double freqHz, T q = T(0.70710678118654752440)) noexcept
         {
-            constexpr float kPi = 3.14159265358979323846f;
-            const float w0 = 2.0f * kPi * std::min(static_cast<float>(freqHz), 0.45f * static_cast<float>(sr)) / static_cast<float>(sr);
-            const float cosW0 = std::cos(w0);
-            const float alpha = std::sin(w0) / (2.0f * q);
-            const float a0Inv = 1.0f / (1.0f + alpha);
+            constexpr T kPi = T(3.14159265358979323846);
+            const T w0 = T(2.0) * kPi * std::min(static_cast<T>(freqHz), T(0.45) * static_cast<T>(sr)) / static_cast<T>(sr);
+            const T cosW0 = std::cos(w0);
+            const T alpha = std::sin(w0) / (T(2.0) * q);
+            const T a0Inv = T(1.0) / (T(1.0) + alpha);
 
-            b0 = ((1.0f - cosW0) * 0.5f) * a0Inv;
-            b1 =  (1.0f - cosW0)        * a0Inv;
+            b0 = ((T(1.0) - cosW0) * T(0.5)) * a0Inv;
+            b1 =  (T(1.0) - cosW0)        * a0Inv;
             b2 = b0;
-            a1 = (-2.0f * cosW0)        * a0Inv;
-            a2 = (1.0f - alpha)         * a0Inv;
+            a1 = (-T(2.0) * cosW0)        * a0Inv;
+            a2 = (T(1.0) - alpha)         * a0Inv;
             reset();
         }
 
         void setHighPass(double sr, double freqHz) noexcept
         {
-            constexpr float kPi = 3.14159265358979323846f;
-            constexpr float kInvSqrt2 = 0.70710678118654752440f;
-            const float w0 = 2.0f * kPi * std::min(static_cast<float>(freqHz), 0.45f * static_cast<float>(sr)) / static_cast<float>(sr);
-            const float cosW0 = std::cos(w0);
-            const float alpha = std::sin(w0) * kInvSqrt2;
-            const float a0Inv = 1.0f / (1.0f + alpha);
+            constexpr T kPi = T(3.14159265358979323846);
+            constexpr T kInvSqrt2 = T(0.70710678118654752440);
+            const T w0 = T(2.0) * kPi * std::min(static_cast<T>(freqHz), T(0.45) * static_cast<T>(sr)) / static_cast<T>(sr);
+            const T cosW0 = std::cos(w0);
+            const T alpha = std::sin(w0) * kInvSqrt2;
+            const T a0Inv = T(1.0) / (T(1.0) + alpha);
 
-            b0 =  ((1.0f + cosW0) * 0.5f) * a0Inv;
-            b1 = -(1.0f + cosW0)         * a0Inv;
+            b0 =  ((T(1.0) + cosW0) * T(0.5)) * a0Inv;
+            b1 = -(T(1.0) + cosW0)         * a0Inv;
             b2 = b0;
-            a1 = (-2.0f * cosW0)         * a0Inv;
-            a2 = (1.0f - alpha)          * a0Inv;
+            a1 = (-T(2.0) * cosW0)         * a0Inv;
+            a2 = (T(1.0) - alpha)          * a0Inv;
             reset();
         }
 
+        // Input/output stay float at the boundary; the state and
+        // coefficients run in T.
         float process(float x) noexcept
         {
-            const float y = b0 * x + z1;
-            z1 = b1 * x - a1 * y + z2;
-            z2 = b2 * x - a2 * y;
-            return y;
+            const T y = b0 * static_cast<T>(x) + z1;
+            z1 = b1 * static_cast<T>(x) - a1 * y + z2;
+            z2 = b2 * static_cast<T>(x) - a2 * y;
+            return static_cast<float>(y);
         }
     };
+
+    using Biquad  = BiquadT<float>;
+    using BiquadD = BiquadT<double>;
 
     float parabolicRefine(int tau0) const noexcept
     {
@@ -559,7 +569,7 @@ private:
 
     std::array<float, kMaxYinLag + 1> yinCmndf {};
 
-    Biquad hpf50;
+    BiquadD hpf50; // double (preventive; see BiquadT comment above)
     Biquad lpf1800Stage1;
     Biquad lpf1800Stage2;
     Biquad hpf4000;

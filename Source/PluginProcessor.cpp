@@ -21,7 +21,9 @@ inline void computeEqualPowerPan(float panPercent, float& gL, float& gR) noexcep
 // declared parameter must be present with a finite value, otherwise
 // it is reset to its declared default, so a later toggleAB() ->
 // replaceState(slot) cannot leak a stale value from the reused
-// instance into a parameter the saved slot predates.
+// instance into a parameter the saved slot predates. Since the
+// 2026-12-23 fix (P1-3) the same function also repairs the main state
+// tree before replaceState(), so the repair logic lives in one place.
 void sanitizeSlotStateTree(juce::AudioProcessor& proc, juce::ValueTree& slot)
 {
     if (!slot.isValid())
@@ -276,6 +278,7 @@ void SDTuneAudioProcessor::resetAllDsp() noexcept
     unvoicedSamples           = unvoicedResetThreshold;
     voicedBlend               = 0.0f;
     prevShouldResetPitchState = true;
+    prevAllOutputsMuted       = false;
     pitchHopSubCounter        = 0;
     silentSampleCounter       = 0;
 
@@ -289,50 +292,56 @@ void SDTuneAudioProcessor::resetAllDsp() noexcept
 
 void SDTuneAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBlock*/)
 {
-    currentSampleRate = (sampleRate > 0.0) ? sampleRate : 48000.0;
+    const double sr = (sampleRate > 0.0) ? sampleRate : 48000.0;
+    currentSampleRate.store(sr, std::memory_order_relaxed);
     // Audit fix 2026-12-22 (P2): the latency follows the latency_mode
     // parameter (16 ms default, 8 / 4 ms low-latency modes).
+    int mode = currentLatencyMode.load(std::memory_order_relaxed);
     if (latencyModeParam != nullptr)
-        currentLatencyMode = juce::jlimit(0, 2, static_cast<int>(std::lround(latencyModeParam->load())));
-    currentLatencySamples = latencySamplesForMode(currentLatencyMode, currentSampleRate);
-    setLatencySamples(currentLatencySamples);
+        mode = juce::jlimit(0, 2, static_cast<int>(std::lround(latencyModeParam->load())));
+    currentLatencyMode.store(mode, std::memory_order_relaxed);
+    // Local name must not be `latencySamples`: it would shadow
+    // juce::AudioProcessor::latencySamples (-Wshadow).
+    const int newLatencySamples = latencySamplesForMode(mode, sr);
+    currentLatencySamples.store(newLatencySamples, std::memory_order_relaxed);
+    setLatencySamples(newLatencySamples);
 
-    dcBlocker.prepare(currentSampleRate);
-    pitchDetector.prepare(currentSampleRate, latencyMsForMode(currentLatencyMode));
-    targetResolver.prepare(currentSampleRate);
+    dcBlocker.prepare(sr);
+    pitchDetector.prepare(sr, latencyMsForMode(mode));
+    targetResolver.prepare(sr);
     // Both voices share one EpochTracker: they receive identical
     // (nRef, nWrite, bpfRing, f0Hz, voiced, shouldResetEpoch) inputs, so
     // the epoch peak search runs once per sample instead of twice.
     tone1Voice.setSharedEpochTracker(&epochTracker);
     tone2Voice.setSharedEpochTracker(&epochTracker);
-    tone1Voice.prepare(currentSampleRate, currentLatencySamples);
-    tone2Voice.prepare(currentSampleRate, currentLatencySamples);
-    safetyLimiter.prepare(currentSampleRate);
+    tone1Voice.prepare(sr, newLatencySamples);
+    tone2Voice.prepare(sr, newLatencySamples);
+    safetyLimiter.prepare(sr);
 
-    unvoicedResetThreshold = std::max(1, static_cast<int>(std::round(currentSampleRate * 0.050)));
-    crossfadeStepPerSample = 1.0f / std::max(1.0f, static_cast<float>(std::round(currentSampleRate * 0.003)));
-    silentThresholdSamples = std::max(1, static_cast<int>(std::round(currentSampleRate * 1.0)));
+    unvoicedResetThreshold = std::max(1, static_cast<int>(std::round(sr * 0.050)));
+    crossfadeStepPerSample = 1.0f / std::max(1.0f, static_cast<float>(std::round(sr * 0.003)));
+    silentThresholdSamples = std::max(1, static_cast<int>(std::round(sr * 1.0)));
 
     constexpr double kSmoothSec = 0.005;
-    tuneSpeedSmooth.reset(currentSampleRate, kSmoothSec);
-    nuanceSmooth.reset(currentSampleRate, kSmoothSec);
-    amountSmooth.reset(currentSampleRate, kSmoothSec);
-    calibSmooth.reset(currentSampleRate, kSmoothSec);
+    tuneSpeedSmooth.reset(sr, kSmoothSec);
+    nuanceSmooth.reset(sr, kSmoothSec);
+    amountSmooth.reset(sr, kSmoothSec);
+    calibSmooth.reset(sr, kSmoothSec);
     // Audit fix 2026-12-22 (P2): 3.0 ms ramps for the transpose steps.
     constexpr double kTransSmoothSec = 0.003;
-    t1TransSmooth.reset(currentSampleRate, kTransSmoothSec);
-    t2TransSmooth.reset(currentSampleRate, kTransSmoothSec);
-    masterGainSmooth.reset(currentSampleRate, kSmoothSec);
-    bypGainSmooth.reset(currentSampleRate, kSmoothSec);
-    bypPanSmooth.reset(currentSampleRate, kSmoothSec);
-    t1GainSmooth.reset(currentSampleRate, kSmoothSec);
-    t1PanSmooth.reset(currentSampleRate, kSmoothSec);
-    t1FineSmooth.reset(currentSampleRate, kSmoothSec);
-    t1ShiftSmooth.reset(currentSampleRate, kSmoothSec);
-    t2GainSmooth.reset(currentSampleRate, kSmoothSec);
-    t2PanSmooth.reset(currentSampleRate, kSmoothSec);
-    t2FineSmooth.reset(currentSampleRate, kSmoothSec);
-    t2ShiftSmooth.reset(currentSampleRate, kSmoothSec);
+    t1TransSmooth.reset(sr, kTransSmoothSec);
+    t2TransSmooth.reset(sr, kTransSmoothSec);
+    masterGainSmooth.reset(sr, kSmoothSec);
+    bypGainSmooth.reset(sr, kSmoothSec);
+    bypPanSmooth.reset(sr, kSmoothSec);
+    t1GainSmooth.reset(sr, kSmoothSec);
+    t1PanSmooth.reset(sr, kSmoothSec);
+    t1FineSmooth.reset(sr, kSmoothSec);
+    t1ShiftSmooth.reset(sr, kSmoothSec);
+    t2GainSmooth.reset(sr, kSmoothSec);
+    t2PanSmooth.reset(sr, kSmoothSec);
+    t2FineSmooth.reset(sr, kSmoothSec);
+    t2ShiftSmooth.reset(sr, kSmoothSec);
 
     tuneSpeedSmooth.setCurrentAndTargetValue(tuneSpeedParam->load());
     nuanceSmooth.setCurrentAndTargetValue(nuanceParam->load());
@@ -354,6 +363,25 @@ void SDTuneAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBloc
 
     resetAllDsp();
     isIdleSilentAtomic.store(false, std::memory_order_release);
+}
+
+// Fix 2026-12-23 (P0-1): a latency_mode change detected on the audio
+// thread is applied here, on the message thread only. prepareToPlay()
+// re-initialises the DSP (~1.87 MB of zeroing, including two
+// PitchDetector resets) and calls setLatencySamples() and
+// pitchFifo.reset(), none of which may run on the audio thread.
+// suspendProcessing() waits for the current processBlock() to finish,
+// so the re-init cannot race audio processing. The block that detected
+// the change keeps processing at the old latency until this runs.
+void SDTuneAudioProcessor::handleAsyncUpdate()
+{
+    const int mode = pendingLatencyMode.exchange(-1, std::memory_order_relaxed);
+    if (mode < 0 || mode == currentLatencyMode.load(std::memory_order_relaxed))
+        return;
+
+    suspendProcessing(true);
+    prepareToPlay(currentSampleRate.load(std::memory_order_relaxed), 0);
+    suspendProcessing(false);
 }
 
 void SDTuneAudioProcessor::releaseResources()
@@ -511,15 +539,25 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     const int numInputChannels  = getTotalNumInputChannels();
     const int numOutputChannels = getTotalNumOutputChannels();
 
-    // Audit fix 2026-12-22 (P2): a latency_mode change re-initialises
-    // the DSP at the new delay (prepareToPlay resets all DSP state,
-    // including held MIDI notes) and the host re-compensates.
+    // Fix 2026-12-23 (P0-1): a latency_mode change only records the
+    // pending mode here; the re-init is deferred to handleAsyncUpdate()
+    // on the message thread (see above). The current block keeps the
+    // old latency, so nRef stays consistent within the block.
     if (latencyModeParam != nullptr)
     {
         const int newMode = juce::jlimit(0, 2, static_cast<int>(std::lround(latencyModeParam->load())));
-        if (newMode != currentLatencyMode)
-            prepareToPlay(currentSampleRate, numSamples);
+        if (newMode != currentLatencyMode.load(std::memory_order_relaxed))
+        {
+            pendingLatencyMode.store(newMode, std::memory_order_relaxed);
+            triggerAsyncUpdate();
+        }
     }
+
+    // Snapshot the latency once per block (P1-3): the mode can only
+    // change between blocks now, but the snapshot keeps nRef
+    // consistent even if a message-thread prepareToPlay() lands
+    // mid-block.
+    const int blockLatencySamples = currentLatencySamples.load(std::memory_order_relaxed);
 
     // Process MIDI events cleanly even if buffer is empty
     if (numSamples == 0)
@@ -558,11 +596,19 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         scaleMask[k] = (scaleNoteParams[k]->load() >= 0.5f);
 
     bool isPlaying = false;
+    bool playHeadAvailable = false;
     if (auto* ph = getPlayHead())
     {
         if (const auto pos = ph->getPosition())
+        {
             isPlaying = pos->getIsPlaying();
+            playHeadAvailable = true;
+        }
     }
+    // Host transport state for the editor's REVIEW auto-entry (see
+    // isHostPlaying()): a missing playhead counts as playing, so the
+    // editor cannot mistake "no playhead" for a stopped transport.
+    hostPlayingAtomic.store(playHeadAvailable ? isPlaying : true, std::memory_order_relaxed);
 
     float* chL = buffer.getWritePointer(0);
     float* chR = buffer.getWritePointer(1);
@@ -600,7 +646,7 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
 
         // Push to streaming 2^15 input ring buffers @ n_write
         const int64_t nWrite = totalSamplesWritten;
-        const int64_t nRef   = nWrite - static_cast<int64_t>(currentLatencySamples);
+        const int64_t nRef   = nWrite - static_cast<int64_t>(blockLatencySamples);
         const size_t  wSlot  = static_cast<size_t>(nWrite & sdtune::PitchDetector::kInputRingMask);
 
         inputRingL[wSlot] = dcL;
@@ -638,6 +684,15 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
                                   && (curT1Gain <= 0.0f && !t1GainSmooth.isSmoothing())
                                   && (curT2Gain <= 0.0f && !t2GainSmooth.isSmoothing());
         pitchDetector.setAnalysisEnabled(!allOutputsMuted);
+        // Fix 2026-12-23 (P0-2 (a)): on the rising edge of a full mute,
+        // drop the last voiced result. Without this, lastResult stays
+        // voiced while analysis is stopped, the 50 ms unvoiced reset
+        // never progresses during the mute, and the epoch chain goes
+        // stale (see PsolaVoice.h). Clearing here lets the reset run
+        // during the mute so the resume starts from fresh pitch state.
+        if (allOutputsMuted && !prevAllOutputsMuted)
+            pitchDetector.clearLastResult();
+        prevAllOutputsMuted = allOutputsMuted;
 
         // Module 1: Streaming YIN & 3-Metric Voicing Detector
         const float xMono = 0.5f * (dcL + dcR);
@@ -790,6 +845,10 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     teleDetuneCentsAtomic.store(latestPkt.detuneCents, std::memory_order_relaxed);
     teleVoicedAtomic.store(static_cast<int>(latestPkt.voiced), std::memory_order_relaxed);
     teleTuneModeAtomic.store(static_cast<int>(latestPkt.tuneMode), std::memory_order_relaxed);
+    // Fix 2026-12-23 (P2-b): publish the limiter GR once per block for
+    // the indicator (getLimiterGrDb()); reading it does not touch the
+    // limiter state.
+    limiterGrDbAtomic.store(safetyLimiter.getCurrentGrDb(), std::memory_order_relaxed);
 
     isIdleSilentAtomic.store(silentSampleCounter >= silentThresholdSamples, std::memory_order_release);
 }
@@ -818,13 +877,17 @@ void SDTuneAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer
     const int numInputChannels  = getTotalNumInputChannels();
     const int numOutputChannels = getTotalNumOutputChannels();
 
-    // Audit fix 2026-12-22 (P2): apply a latency_mode change while
-    // bypassed too, so the delay stays consistent on unbypass.
+    // Fix 2026-12-23 (P0-1): same deferral as processBlock(): record
+    // the pending mode; handleAsyncUpdate() applies it on the message
+    // thread.
     if (latencyModeParam != nullptr)
     {
         const int newMode = juce::jlimit(0, 2, static_cast<int>(std::lround(latencyModeParam->load())));
-        if (newMode != currentLatencyMode)
-            prepareToPlay(currentSampleRate, numSamples);
+        if (newMode != currentLatencyMode.load(std::memory_order_relaxed))
+        {
+            pendingLatencyMode.store(newMode, std::memory_order_relaxed);
+            triggerAsyncUpdate();
+        }
     }
 
     if (numSamples == 0)
@@ -859,14 +922,25 @@ void SDTuneAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer
     updateSmoothedTargets(true, numSamples);
 
     bool isPlaying = false;
+    bool playHeadAvailable = false;
     if (auto* ph = getPlayHead())
     {
         if (const auto pos = ph->getPosition())
+        {
             isPlaying = pos->getIsPlaying();
+            playHeadAvailable = true;
+        }
     }
 
+    // Host transport state for the editor's REVIEW auto-entry (see
+    // isHostPlaying()): a missing playhead counts as playing, so the
+    // editor cannot mistake "no playhead" for a stopped transport.
+    // Updated here as well as in processBlock(), so the state does
+    // not go stale while bypassed.
+    hostPlayingAtomic.store(playHeadAvailable ? isPlaying : true, std::memory_order_relaxed);
+
     // Clamped so the delay never goes negative; 768 before prepareToPlay.
-    const int latency = std::max(0, currentLatencySamples);
+    const int latency = std::max(0, currentLatencySamples.load(std::memory_order_relaxed));
 
     float* chL = buffer.getWritePointer(0);
     float* chR = buffer.getWritePointer(1);
@@ -936,6 +1010,9 @@ void SDTuneAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer
     teleDetuneCentsAtomic.store(0.0f, std::memory_order_relaxed);
     teleVoicedAtomic.store(0, std::memory_order_relaxed);
     teleTuneModeAtomic.store(0, std::memory_order_relaxed);
+    // Fix 2026-12-23 (P2-b): the limiter does not run while bypassed,
+    // so no stale GR value survives.
+    limiterGrDbAtomic.store(0.0f, std::memory_order_relaxed);
 
     isIdleSilentAtomic.store(silentSampleCounter >= silentThresholdSamples, std::memory_order_release);
 }
@@ -994,6 +1071,12 @@ void SDTuneAudioProcessor::applyFactoryPreset(int index, bool withGestures)
     setParamValue("nuance",     p.nuance);
     setParamValue("amount",     p.amount);
     setParamValue("calib",      p.calib);
+    // Fix 2026-12-23 (P1-2): humanize / note_trans are preset values
+    // too; without these a preset change left the previous values in
+    // place. All six presets carry 0% (the pre-fix behaviour), so
+    // applying a preset resets both to 0%.
+    setParamValue("humanize",   p.humanize);
+    setParamValue("note_trans", p.noteTrans);
     setParamValue("tune_scale", p.tuneScale ? 1.0f : 0.0f);
     setParamValue("tune_midi",  p.tuneMidi  ? 1.0f : 0.0f);
     setParamValue("tune_chord", p.tuneChord ? 1.0f : 0.0f);
@@ -1133,40 +1216,18 @@ void SDTuneAudioProcessor::setStateInformation(const void* data, int sizeInBytes
         }
         const bool restoredSlotBActive = xmlState->getBoolAttribute("abActiveSlot", false);
 
-        apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
-
-        // Repair the restored state: replaceState leaves parameters
-        // that are missing from the XML at whatever value this instance
-        // currently holds, which is only the declared default on a
-        // fresh instance. Reset any missing or non-finite parameter to
-        // its declared default so an older session loaded into a reused
-        // instance cannot leak stale values into parameters it predates.
-        {
-            std::vector<juce::String> presentIds;
-            std::vector<juce::String> invalidIds;
-            for (auto child : apvts.state)
-            {
-                if (!child.hasType("PARAM"))
-                    continue;
-                const auto id = child.getProperty("id").toString();
-                const double value = static_cast<double>(child.getProperty("value", 0.0));
-                presentIds.push_back(id);
-                if (!std::isfinite(value))
-                    invalidIds.push_back(id);
-            }
-
-            for (auto* param : getParameters())
-            {
-                auto* ranged = dynamic_cast<juce::RangedAudioParameter*>(param);
-                if (ranged == nullptr)
-                    continue;
-                const auto id = ranged->getParameterID();
-                const bool present = std::find(presentIds.begin(), presentIds.end(), id) != presentIds.end();
-                const bool invalid = std::find(invalidIds.begin(), invalidIds.end(), id) != invalidIds.end();
-                if (!present || invalid)
-                    ranged->setValueNotifyingHost(ranged->getDefaultValue());
-            }
-        }
+        // Fix 2026-12-23 (P1-3): repair the main state tree with the
+        // same sanitizeSlotStateTree() used for the A/B slot, before
+        // replaceState(). Missing parameters are added at their
+        // declared default and non-finite values are replaced, so an
+        // older session loaded into a reused instance cannot leak stale
+        // values. The previous replaceState()-then-setValueNotifyingHost
+        // repair is removed: state loading no longer emits host
+        // parameter-change notifications for the repaired parameters,
+        // and the repair logic lives in one place.
+        juce::ValueTree mainTree = juce::ValueTree::fromXml(*xmlState);
+        sanitizeSlotStateTree(*this, mainTree);
+        apvts.replaceState(mainTree);
 
         // A/B slot state is restored from the saved state now. A state
         // that claims slot B is active but carries no stored other slot

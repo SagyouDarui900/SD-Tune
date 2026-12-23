@@ -67,7 +67,8 @@ private:
 
 } // namespace sdtune
 
-class SDTuneAudioProcessor : public juce::AudioProcessor
+class SDTuneAudioProcessor : public juce::AudioProcessor,
+                              private juce::AsyncUpdater
 {
 public:
     SDTuneAudioProcessor();
@@ -89,7 +90,9 @@ public:
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override
     {
-        return static_cast<double>(currentLatencySamples) / currentSampleRate;
+        const double sr = currentSampleRate.load(std::memory_order_relaxed);
+        return static_cast<double>(currentLatencySamples.load(std::memory_order_relaxed))
+             / ((sr > 0.0) ? sr : 48000.0);
     }
 
     int getNumPrograms() override;
@@ -111,10 +114,32 @@ public:
     sdtune::LockFreeFifo<sdtune::PitchPacket, 1024>& getPitchFifo() noexcept { return pitchFifo; }
 
     bool isIdleSilent() const noexcept { return isIdleSilentAtomic.load(std::memory_order_acquire); }
-    int getLatencySamplesReported() const noexcept { return currentLatencySamples; }
+    int getLatencySamplesReported() const noexcept { return currentLatencySamples.load(std::memory_order_relaxed); }
     // Latency mode: 0 = 16 ms (default), 1 = 8 ms, 2 = 4 ms.
     // The value is the latency_mode parameter index.
-    int getLatencyMode() const noexcept { return currentLatencyMode; }
+    int getLatencyMode() const noexcept { return currentLatencyMode.load(std::memory_order_relaxed); }
+    // Test hook (IntegrationTest only): applies a pending
+    // latency_mode change synchronously on the calling thread.
+    // Production code never calls this; in normal use the
+    // AsyncUpdater delivers the change on the message thread.
+    // handleAsyncUpdate() is private and the AsyncUpdater base is
+    // private, so the test cannot drive the update itself.
+    // Must run on the message thread: handleAsyncUpdate() calls
+    // suspendProcessing(), which would deadlock if called from the
+    // audio thread while processBlock() is running.
+    void applyPendingLatencyModeNow()
+    {
+        JUCE_ASSERT_MESSAGE_THREAD;
+        if (isUpdatePending())
+            handleAsyncUpdate();
+    }
+    // Safety-limiter gain reduction in dB, sampled once per processBlock()
+    // (0 while bypassed). DSP side only; the editor indicator is separate.
+    float getLimiterGrDb() const noexcept { return limiterGrDbAtomic.load(std::memory_order_relaxed); }
+    // Host transport state as seen by the last processBlock() call. True
+    // when the playhead is unavailable: the editor's REVIEW auto-entry
+    // must not treat a missing playhead as "stopped".
+    bool isHostPlaying() const noexcept { return hostPlayingAtomic.load(std::memory_order_relaxed); }
     static double latencyMsForMode(int mode) noexcept
     {
         return (mode == 1) ? 8.0 : (mode == 2) ? 4.0 : 16.0;
@@ -147,6 +172,10 @@ public:
 private:
     void resetAllDsp() noexcept;
     void applyFactoryPreset(int index, bool withGestures);
+    // Applies a pending latency_mode change on the message thread
+    // (AsyncUpdater): suspends processing and re-runs prepareToPlay().
+    // Never called from the audio thread.
+    void handleAsyncUpdate() override;
     void handleMidiMessage(const juce::MidiMessage& msg) noexcept;
     // Applies every event in the buffer to the MIDI state. Used on the
     // early-return paths (empty block, unsupported bus layout) so note
@@ -250,14 +279,24 @@ private:
     std::vector<float> inputRingL;
     std::vector<float> inputRingR;
 
-    double  currentSampleRate         = 48000.0;
-    int     currentLatencySamples     = 768;
+    // Audio-thread latency state. prepareToPlay() (message thread)
+    // writes these; getTailLengthSeconds() can be called by the host
+    // from any thread and processBlock() reads them, so all three are
+    // atomic. processBlock() snapshots the latency once per block.
+    std::atomic<double> currentSampleRate   { 48000.0 };
+    std::atomic<int>    currentLatencySamples { 768 };
     // Audit fix 2026-12-22 (P2): latency mode, 0 = 16 ms (default),
     // 1 = 8 ms, 2 = 4 ms. prepareToPlay() derives
-    // currentLatencySamples from this; a mode change during
-    // processBlock() re-runs prepareToPlay() (DSP re-init, brief
-    // dropout) so the host re-compensates to the new delay.
-    int     currentLatencyMode        = 0;
+    // currentLatencySamples from this. A mode change during
+    // processBlock() no longer re-runs prepareToPlay() on the audio
+    // thread: it stores the new mode in pendingLatencyMode and defers
+    // the re-init to handleAsyncUpdate() on the message thread (brief
+    // dropout while suspended, host re-compensates to the new delay).
+    std::atomic<int>    currentLatencyMode  { 0 };
+    // Pending latency mode for the AsyncUpdater hand-off, or -1 when
+    // no change is pending. Last-write-wins: rapid changes coalesce
+    // into a single handleAsyncUpdate() applying the newest mode.
+    std::atomic<int>    pendingLatencyMode  { -1 };
     int64_t totalSamplesWritten       = 0;
 
     // Centralized unvoiced/silence state machine (50.0 ms reset threshold + 3.0 ms crossfade)
@@ -266,6 +305,9 @@ private:
     float voicedBlend                 = 0.0f;
     float crossfadeStepPerSample      = 1.0f / 144.0f; // 3.0 ms @ 48 kHz
     bool  prevShouldResetPitchState   = true;
+    // Previous all-outputs-muted state, for the rising-edge
+    // clearLastResult() in processBlock() (P0-2 (a)).
+    bool  prevAllOutputsMuted         = false;
 
     // Zero-allocation MIDI state. noteHistory is sized for all 128
     // notes so holding more notes than the history could keep can never
@@ -285,13 +327,21 @@ private:
     int               silentThresholdSamples = 48000;
     std::atomic<bool> isIdleSilentAtomic { false };
 
-    // Latest sidebar telemetry atomics
+    // Latest header telemetry atomics
     std::atomic<float> teleInMidiAtomic        { 0.0f };
     std::atomic<float> teleTargetMidiAtomic    { 0.0f };
     std::atomic<float> teleCorrectedMidiAtomic { 0.0f };
     std::atomic<float> teleDetuneCentsAtomic   { 0.0f };
     std::atomic<int>   teleVoicedAtomic        { 0 };
     std::atomic<int>   teleTuneModeAtomic      { 0 };
+    // Safety-limiter gain reduction (dB), stored once per block (P2-b).
+    std::atomic<float> limiterGrDbAtomic       { 0.0f };
+    // Host transport state from the last processBlock() /
+    // processBlockBypassed() call (see isHostPlaying()). Defaults to
+    // playing: a missing playhead must not look like a stopped
+    // transport, and before the first block there is no transport
+    // information at all, so the conservative default also applies.
+    std::atomic<bool>  hostPlayingAtomic       { true };
 
     // A/B slot comparison (no host automation notification on swap)
     juce::ValueTree otherSlotState;

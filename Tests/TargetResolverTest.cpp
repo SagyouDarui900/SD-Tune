@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <iostream>
 
+#include "dsp/FactoryPresets.h"
 #include "dsp/ScalePresets.h"
 #include "dsp/TargetResolver.h"
 
@@ -262,6 +263,132 @@ void testNoteTransitionGlide()
 
     std::cout << "  [OK] Note Transition 0% steps at once; 100% glides 69.10 @20 ms -> 69.92 @500 ms\n";
 }
+// Fix 2026-12-23 (P1-4 (b), S-2): the Humanize relaxation was
+// changed from a per-sample std::exp(-holdSec / 0.5) to a recurrence
+// (humanizeExpState *= exp(-1 / (0.5 * sr))). This test compares the
+// production output against a direct-exp reference model over 1.2M
+// samples (25 s at 48 kHz), including the lift from 0% mid-note:
+// Humanize runs at 0% for the first 0.5 s, then switches to 100%.
+// The recurrence advances whether or not Humanize is on, so the
+// relaxation must already be converged (relax = 1 - exp(-1)) at the
+// switch; gating the advance on the ratio would ramp from 0 instead.
+// Tolerance is 1e-5 on mCorrected: the measured max deviation is
+// ~3.8e-6 in both scenarios, which is the float half-ulp at
+// mCorrected ~= 69 (2^-18), from the float cast of mCorrected; the
+// double-rounding part (recurrence vs direct exp, plus the 10 s hold
+// cap freezing the state at exp(-20)) is ~1e-10. A real recurrence
+// error is far above the tolerance: gating the advance on the ratio
+// moves mCorrected by up to ~0.05 at the lift (measured in scratch).
+void testHumanizeRecurrenceMatchesDirectExp()
+{
+    const auto cMajMask = sdtune::buildScaleMask(2, 0);
+    const auto emptyMask = sdtune::buildScaleMask(1, 0);
+    const double sr = 48000.0;
+    const float sharpA4 = 442.0f; // mIn = 69.078, target 69.0
+
+    // Reference model: relax(n) = ratio(n) * (1 - exp(-n / (0.5*sr))),
+    // mCorrected = mIn + (1 - relax) * (mTarget - mIn). With
+    // tuneSpeed 100 / nuance 0 / amount 100 / noteTrans 0 the
+    // production mSmoothed equals mTarget (up to ~1e-14 of
+    // vibrato-extraction rounding), so the reference and the
+    // production output agree to the double rounding of the recurrence.
+    auto runScenario = [&](bool liftFromZero, int numSamples, int& exactMatches)
+    {
+        sdtune::TargetResolver tr;
+        tr.prepare(sr);
+        double maxAbsDiff = 0.0;
+        exactMatches = 0;
+        float mIn = 0.0f, mTarget = 0.0f;
+        for (int n = 0; n < numSamples; ++n)
+        {
+            const float humanizePct = (liftFromZero && n < 24000) ? 0.0f : 100.0f;
+            const auto res = tr.processSample(sharpA4, true, (n == 0), 440.0f, true, false, false,
+                                              cMajMask, emptyMask, false, 60,
+                                              100.0f, 0.0f, 100.0f, humanizePct, 0.0f);
+            if (n == 0)
+            {
+                mIn = res.mIn;
+                mTarget = res.mTarget;
+            }
+            const double ratio = static_cast<double>(humanizePct) * 0.01;
+            const double relaxRef = ratio * (1.0 - std::exp(-static_cast<double>(n) / (0.5 * sr)));
+            const double ref = static_cast<double>(mIn)
+                + (1.0 - relaxRef) * (static_cast<double>(mTarget) - static_cast<double>(mIn));
+            const double diff = std::abs(static_cast<double>(res.mCorrected) - ref);
+            maxAbsDiff = std::max(maxAbsDiff, diff);
+            if (static_cast<float>(ref) == res.mCorrected)
+                ++exactMatches;
+            CHECK(diff <= 1e-5);
+        }
+        return maxAbsDiff;
+    };
+
+    int exactA = 0, exactB = 0;
+    const double maxA = runScenario(false, 1200000, exactA);
+    const double maxB = runScenario(true, 1200000, exactB);
+    std::cout << "  [OK] Humanize recurrence matches direct exp over 1.2M samples; max |diff| = "
+              << maxA << " (always on, " << exactA << "/1200000 exact float matches), "
+              << maxB << " (lift from 0% at 0.5 s, " << exactB << "/1200000 exact float matches)\n";
+}
+
+// Fix 2026-12-23 (P1-2): every factory preset carries humanize /
+// note_trans (0% on all six, the pre-fix behaviour), so applying a
+// preset resets both instead of leaving the previous values in place.
+//
+// Discrimination note (S-5): this test needs the FactoryPreset
+// humanize / noteTrans members (FactoryPresets.h), which do not exist
+// in the pre-fix code, so it does not compile against the unmodified
+// pre-fix tree; that non-compilation is the discrimination for the
+// members' existence. The behavioural discrimination for P1-2
+// (presets actually resetting the values) is
+// testFactoryPresetResetsHumanizeNoteTrans in IntegrationTest, which
+// runs unmodified on pre-fix code and fails there (humanize stays 80).
+void testFactoryPresetHumanizeDefaults()
+{
+    CHECK(sdtune::kNumFactoryPresets == 6);
+    for (int i = 0; i < sdtune::kNumFactoryPresets; ++i)
+    {
+        CHECK(sdtune::kFactoryPresets[i].humanize == 0.0f);
+        CHECK(sdtune::kFactoryPresets[i].noteTrans == 0.0f);
+    }
+    std::cout << "  [OK] All 6 factory presets carry humanize=0, note_trans=0\n";
+}
+
+// Fix 2026-12-23 (P1-4 (c)): the Humanize hold timer saturates at
+// 10 s of samples instead of growing until the signed int overflows
+// (~3.1 h at 192 kHz). At a 1000 Hz sample rate the cap is 10000
+// samples; 25000 samples of one sustained target must stop there.
+// The correction stays finite and converged past the cap.
+//
+// Discrimination note (S-5): this test needs the
+// getSamplesSinceTargetChangeForTest() hook (TargetResolver.h), which
+// does not exist in the pre-fix code. To reproduce the scratch check,
+// port only the getter to the pre-fix TargetResolver and run the test
+// there: the counter keeps growing (25000, not the capped 10000), so
+// the counter CHECK fails. The mCorrected CHECK alone passes on
+// pre-fix code (the correction is fully relaxed by 10 s either way);
+// only the counter CHECK discriminates the fix.
+void testHoldTimerSaturates()
+{
+    const auto cMajMask = sdtune::buildScaleMask(2, 0);
+    const auto emptyMask = sdtune::buildScaleMask(1, 0);
+    sdtune::TargetResolver tr;
+    tr.prepare(1000.0);
+
+    float lastCorrected = 0.0f;
+    for (int n = 0; n < 25000; ++n)
+    {
+        const auto res = tr.processSample(442.0f, true, (n == 0), 440.0f, true, false, false,
+                                          cMajMask, emptyMask, false, 60,
+                                          100.0f, 100.0f, 100.0f, 100.0f, 0.0f);
+        lastCorrected = res.mCorrected;
+    }
+    CHECK(tr.getSamplesSinceTargetChangeForTest() == 10000);
+    CHECK(std::isfinite(lastCorrected));
+    // Fully relaxed by 10 s: within 0.001 of the raw input pitch.
+    CHECK(std::abs(lastCorrected - 69.078f) < 0.001f);
+    std::cout << "  [OK] Hold timer saturates at 10000 samples (10 s @ 1000 Hz); mCorrected=" << lastCorrected << "\n";
+}
 } // namespace
 
 int main()
@@ -272,6 +399,9 @@ int main()
     testVoicedOnsetSnapAndVibrato();
     testHumanizeRelaxesSustainedNotes();
     testNoteTransitionGlide();
+    testFactoryPresetHumanizeDefaults();
+    testHoldTimerSaturates();
+    testHumanizeRecurrenceMatchesDirectExp();
     std::cout << "All TargetResolverTest checks PASSED.\n";
     return 0;
 }

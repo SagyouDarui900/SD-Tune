@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SDTune VERSION 1.1.0)
+project(SDTune VERSION 1.1.1)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,6 +42,7 @@ target_sources(SDTune PRIVATE
     Source/dsp/TargetResolver.h
     Source/dsp/PsolaVoice.h
     Source/dsp/SafetyLimiter.h
+    Source/StrictParse.h
     Source/ui/RetroLookAndFeel.h
     Source/ui/SDCommonUI.h
     Source/ui/PitchVisualizer.h
@@ -57,7 +58,6 @@ target_compile_definitions(SDTune
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
-        JUCE_DISPLAY_SPLASH_SCREEN=0
 )
 
 target_link_libraries(SDTune
@@ -89,6 +89,7 @@ endfunction()
 sdtune_add_dsp_test(PitchDetectorTest  Tests/PitchDetectorTest.cpp)
 sdtune_add_dsp_test(TargetResolverTest Tests/TargetResolverTest.cpp)
 sdtune_add_dsp_test(PsolaVoiceTest     Tests/PsolaVoiceTest.cpp)
+sdtune_add_dsp_test(StrictParseTest    Tests/StrictParseTest.cpp)
 
 # ------------------------------------------------------------------------------
 # Integration Test (Full SDTuneAudioProcessor end-to-end verification)
@@ -112,7 +113,6 @@ target_compile_definitions(IntegrationTest PRIVATE
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0
-    JUCE_DISPLAY_SPLASH_SCREEN=0
     JucePlugin_Name="SD-Tune"
 )
 

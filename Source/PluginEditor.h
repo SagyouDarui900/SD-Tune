@@ -77,7 +77,14 @@ public:
     void mouseUp(const juce::MouseEvent& e) override
     {
         if (e.mods.isPopupMenu())
+        {
+            // P1-6: still end the drag. Slider::mouseUp() resets the
+            // current drag (ScopedDragNotification -> stoppedDragging()),
+            // which closes the parameter change gesture; returning early
+            // left the gesture open until the next mouseDown.
+            juce::Slider::mouseUp(e);
             return;
+        }
 
         if (wasCtrlReset)
         {
@@ -95,10 +102,18 @@ private:
 };
 
 /**
- * Compact calibration control for the piano-roll header bar (26 px high):
- * shows "CALIB 440.0 Hz", vertical drag changes the value (0.1 Hz/px,
- * Shift = 0.01 Hz/px), double-click opens an inline text editor.
- * Automation gestures are begun/ended around drags and text edits.
+ * Compact calibration control for the second header row (24 px high):
+ * shows "CALIB 440.0 Hz". Same operation scheme as RetroSlider (P1-1):
+ *  - Vertical drag changes the value (0.1 Hz/px, Shift = 0.01 Hz/px),
+ *    accumulated from the last drag position so pressing/releasing Shift
+ *    mid-drag does not jump the value
+ *  - Mouse wheel changes the value (0.1 Hz/notch, Shift = 0.01 Hz/notch)
+ *  - Double-click / Ctrl + Click: reset to 440.0 Hz
+ *  - Shift + Double-click / Alt + Click: open inline text editor
+ *  - Right-click: host parameter context menu (via the editor)
+ * Automation gestures are begun/ended around drags, wheel moves and text
+ * edits. Dragging is vertical only: the control is narrow, so horizontal
+ * movement must not change the value.
  */
 class CalibControl : public juce::Component
 {
@@ -106,6 +121,9 @@ public:
     CalibControl(SDTuneAudioProcessor& proc, RetroLookAndFeel& laf)
         : processor(proc), lookAndFeel(laf)
     {
+        // P1-1: the editor's mouseUp() reads the component ID to find the
+        // parameter for the host context menu.
+        setComponentID("calib");
         valueLabel.setEditable(true, false, false);
         valueLabel.setInterceptsMouseClicks(false, false);
         valueLabel.setJustificationType(juce::Justification::centredRight);
@@ -140,8 +158,30 @@ public:
 
     void mouseDown(const juce::MouseEvent& e) override
     {
-        dragStartY = e.position.y;
-        dragStartValue = currentHz();
+        // Same guard order as RetroSlider::mouseDown: Alt opens the text
+        // editor, a popup-menu click does nothing, Ctrl resets. Only a
+        // plain left drag begins a change gesture.
+        if (e.mods.isAltDown())
+        {
+            valueLabel.showEditor();
+            return;
+        }
+        if (e.mods.isPopupMenu())
+            return;
+
+        if (e.mods.isCtrlDown())
+        {
+            if (auto* param = getCalibParam())
+            {
+                param->beginChangeGesture();
+                setHz(440.0f);
+                param->endChangeGesture();
+            }
+            return;
+        }
+
+        lastDragPos = e.position;
+        accumulatedHz = currentHz();
         dragging = true;
         if (auto* param = getCalibParam())
             param->beginChangeGesture();
@@ -149,10 +189,41 @@ public:
 
     void mouseDrag(const juce::MouseEvent& e) override
     {
-        if (! dragging)
+        if (! dragging || e.mods.isPopupMenu() || e.mods.isAltDown() || e.mods.isCtrlDown())
             return;
+        // Delta accumulation: only the movement since the last event is
+        // scaled by the current Shift state, so pressing/releasing Shift
+        // mid-drag cannot jump the value.
+        const float dy = lastDragPos.y - e.position.y;
+        lastDragPos = e.position;
         const float step = e.mods.isShiftDown() ? 0.01f : 0.1f; // Hz per px
-        setHz(dragStartValue + (dragStartY - e.position.y) * step);
+        accumulatedHz = juce::jlimit(430.0f, 450.0f, accumulatedHz + dy * step);
+        setHz(accumulatedHz);
+    }
+
+    void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override
+    {
+        if (e.mods.isAnyMouseButtonDown())
+            return;
+        // Skip duplicate wheel events for the same timestamp (same guard
+        // as juce::Slider::Pimpl::mouseWheelMove).
+        if (e.eventTime == lastMouseWheelTime)
+            return;
+        lastMouseWheelTime = e.eventTime;
+
+        const float step = e.mods.isShiftDown() ? 0.01f : 0.1f; // Hz per notch
+        const float deltaHz = wheel.deltaY * (wheel.isReversed ? -1.0f : 1.0f) * step;
+        // Exact-zero comparison would warn (-Wfloat-equal); deltas
+        // below 1e-6 Hz are far under the 0.01 Hz step and a no-op.
+        if (std::abs(deltaHz) < 1e-6f)
+            return;
+        if (auto* param = getCalibParam())
+        {
+            param->beginChangeGesture();
+            setHz(currentHz() + deltaHz);
+            param->endChangeGesture();
+        }
+        refreshFromParameter();
     }
 
     void mouseUp(const juce::MouseEvent&) override
@@ -165,9 +236,22 @@ public:
         refreshFromParameter();
     }
 
-    void mouseDoubleClick(const juce::MouseEvent&) override
+    void mouseDoubleClick(const juce::MouseEvent& e) override
     {
-        valueLabel.showEditor();
+        // Same assignment as RetroSlider::mouseDoubleClick. Note this is
+        // reversed from the previous behaviour (plain double-click used to
+        // open the text editor; Shift + double-click now does that).
+        if (e.mods.isShiftDown())
+        {
+            valueLabel.showEditor();
+            return;
+        }
+        if (auto* param = getCalibParam())
+        {
+            param->beginChangeGesture();
+            setHz(440.0f);
+            param->endChangeGesture();
+        }
     }
 
 private:
@@ -191,28 +275,18 @@ private:
         valueLabel.setText(juce::String(clamped, 1) + " Hz", juce::dontSendNotification);
     }
 
-    void applyLabelText()
-    {
-        const double v = valueLabel.getText().trim().getDoubleValue();
-        if (v <= 0.0)
-        {
-            refreshFromParameter();
-            return;
-        }
-        if (auto* param = getCalibParam())
-        {
-            param->beginChangeGesture();
-            setHz(static_cast<float>(v));
-            param->endChangeGesture();
-        }
-        refreshFromParameter();
-    }
+    // Strict text validation (P0-3 range extension): defined in
+    // PluginEditor.cpp so it can share tryParseDoubleWithSuffix with the
+    // knob parsers. Rejects trailing garbage ("12abc"); a non-positive
+    // value still reverts to the current value.
+    void applyLabelText();
 
     SDTuneAudioProcessor& processor;
     RetroLookAndFeel& lookAndFeel;
     juce::Label valueLabel;
-    float dragStartY = 0.0f;
-    float dragStartValue = 440.0f;
+    juce::Point<float> lastDragPos {};
+    float accumulatedHz = 440.0f;
+    juce::Time lastMouseWheelTime {};
     bool dragging = false;
 };
 
@@ -253,21 +327,34 @@ private:
 
     void showScalePresetMenu();
     void updateVisualStates();
+    void updateLimiterIndicator();
     void applyFixedPalette();
-    void rebuildSidebarDecorPath(float renderScale);
     void rebuildDeckDecorPath();
 
-    // Inline header bar layout (26 px high, base size): title, scale-name
-    // readout, range switch, 6 preset pills. Shared by paint() and resized().
-    // (CALIB lives in the sidebar now, not in the header bar.)
+    // Two-row header layout (base size): row 1 is 28 px (logo, status
+    // badge, DETECTED / TARGET readouts, A/B, 6 preset pills), row 2 is
+    // 24 px (PITCH SCOPE badge, scale-name readout, range switch, CALIB,
+    // LAT, LIM indicator, spec tag). Shared by paint() and resized().
+    // limRect / specTagRect / logoRect / statusBadgeRect / the DETECTED
+    // and TARGET rects are paint-only; the rest place components.
     struct HeaderLayout
     {
+        juce::Rectangle<int> logoRect;
+        juce::Rectangle<int> statusBadgeRect;
+        juce::Rectangle<int> detectedLabelRect;
+        juce::Rectangle<int> detectedValueRect;
+        juce::Rectangle<int> targetLabelRect;
+        juce::Rectangle<int> targetValueRect;
+        juce::Rectangle<int> abRect;
+        std::array<juce::Rectangle<int>, sdtune::kNumFactoryPresets> presetRects;
         juce::Rectangle<int> titleRect;
         juce::Rectangle<int> readoutRect;
         juce::Rectangle<int> range14Rect;
         juce::Rectangle<int> range24Rect;
-        juce::Rectangle<int> abRect;
-        std::array<juce::Rectangle<int>, sdtune::kNumFactoryPresets> presetRects;
+        juce::Rectangle<int> calibRect;
+        juce::Rectangle<int> latencyRect;
+        juce::Rectangle<int> limRect;
+        juce::Rectangle<int> specTagRect;
     };
     HeaderLayout getHeaderLayout() const;
 
@@ -293,9 +380,9 @@ private:
     sdtune::PitchVisualizer visualizer;
     sdtune::CalibControl calibControl;
 
-    // Audit fix 2026-12-22 (P2): latency mode cycler in the sidebar,
-    // replacing the static "16.0 ms PDC" micro-tag. Click cycles
-    // 16 -> 8 -> 4 ms; switching re-initialises the DSP.
+    // Latency mode cycler in the second header row, replacing the
+    // static "16.0 ms PDC" micro-tag. Click cycles 16 -> 8 -> 4 ms;
+    // switching re-initialises the DSP.
     juce::TextButton latencyButton { "LAT 16 ms" };
     void updateLatencyButtonText();
 
@@ -328,9 +415,9 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> tuneMidiAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> tuneChordAttachment;
 
-    // Column 2: CORRECTION & MIX (6 knobs)
-    LabeledKnob tuneSpeedKnob, nuanceKnob, amountKnob;
-    LabeledKnob bypLevelKnob, bypPanKnob, masterVolKnob;
+    // Column 2: CORRECTION & MIX (8 knobs: 4 per row)
+    LabeledKnob tuneSpeedKnob, nuanceKnob, amountKnob, humanizeKnob;
+    LabeledKnob noteTransKnob, bypLevelKnob, bypPanKnob, masterVolKnob;
 
     // Column 3: TONE 1 (MAIN) (5 knobs + 1 toggle)
     LabeledKnob t1LevelKnob, t1PanKnob, t1TransKnob, t1FineKnob, t1ShiftKnob;
@@ -342,37 +429,20 @@ private:
     juce::TextButton t2PresvButton { "PRESV" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> t2PresvAttachment;
 
-    // Cached Y2K honeycomb rosette & 45-degree circuit decor paths, split by
-    // fill colour and stroke width (rebuilt in resized(), drawn into the
-    // cached sidebar image). Stroke widths follow the shared hierarchy:
-    // main frame lines kLineMain, auxiliary parallel lines kLineSub, rosette
-    // cell outlines kLineMid (all times the UI scale). Path coordinates are
-    // snapped in physical pixels for the sidebar image's render scale.
-    juce::Path sidebarDecorLightFillPath;   // textInverted rosette cells + vias
-    juce::Path sidebarDecorSubFillPath;     // subDecor accent rosette cells + vias
-    juce::Path sidebarDecorWhite2Path;      // textInverted stroke, kLineMain (main frames)
-    juce::Path sidebarDecorWhite1Path;      // textInverted stroke, kLineSub (aux parallels, gussets)
-    juce::Path sidebarDecorSub1Path;        // subDecor stroke, kLineSub (aux parallels)
-    juce::Path sidebarDecorWhite15Path;     // textInverted stroke, kLineMid (rosette cell outlines)
-    juce::Path sidebarDecorAccentInnerPath; // mainAccent stroke, kLineSub (rosette inner second frames)
-
-    // Stepped fade via array anchors (top via centre, logical sidebar
-    // coordinates), set in rebuildSidebarDecorPath() and drawn with
-    // per-via alpha into the cached sidebar image.
-    juce::Point<float> sidebarFadeViaTopA {};
-    juce::Point<float> sidebarFadeViaTopB {};
-    juce::Point<float> sidebarFadeViaTopC {};
-
     // Cached Zone C deck bus-line decor (rebuilt in resized(), drawn in paint())
     juce::Path deckBusStrokePath;
     juce::Path deckBusViaPath;
 
-    // Cached telemetry for sidebar repaint checks
+    // Cached telemetry for header row 1 repaint checks
     sdtune::PitchPacket lastTelePacket {};
-    float lastCalibHz = 440.0f;
     bool  lastT1Muted = false;
     bool  lastT2Muted = true;
     bool  lastBypMuted = false;
+
+    // Limiter indicator state (P2-b): lit while the safety limiter is
+    // reducing (GR > 0.01 dB). Read from the processor's atomic in
+    // timerCallback(); only the LIM rect is repainted on change.
+    bool lastLimiterLit = false;
 
     // Power-saving idle state (60 Hz -> 10 Hz when silent > 1 s).
     // Wake-up is poll-only: the 10 Hz timer checks paramsDirty before
@@ -389,27 +459,24 @@ private:
     // thread, and knob drags collapse into a single flag.
     std::atomic<bool> presetToggleDirty { false };
 
-    // L6: cached sidebar readout strings, rebuilt only when the displayed
+    // Cached header row 1 readout strings, rebuilt only when the displayed
     // value changes (see getDetectedPitchReadoutCached /
-    // getTargetNoteReadoutCached).
+    // getTargetNoteReadoutCached). The TARGET readout is the note name
+    // only; the Hz value is shown by the CALIB control.
     juce::String cachedDetectedPitchStr { "--- --c" };
-    juce::String cachedTargetNoteStr { "--- (440 Hz)" };
+    juce::String cachedTargetNoteStr { "---" };
     int cachedDetectedVoiced = -1;
     int cachedDetectedNote = 0;
     int cachedDetectedCents = 0;
     int cachedTargetVoiced = -1;
     int cachedTargetNote = 0;
-    int cachedTargetCalibHz = -1; // calib in 0.1 Hz units (cache key)
 
-    // L5: cached static sidebar image (decor, titles, labels, divider).
-    // Only the pitch readouts and the status badge are drawn per repaint.
-    juce::Image sidebarStaticImage;
-    int sidebarCacheW = 0;
-    int sidebarCacheH = 0;
-    float sidebarCacheRenderScale = 0.0f;
+    // P0-5: a TooltipWindow must exist for the setTooltip() calls to show
+    // anything. Declared last so it is destroyed first (members are
+    // destroyed in reverse declaration order), before the buttons it
+    // shows tips for. Default delay (700 ms), default appearance.
+    juce::TooltipWindow tooltipWindow { this };
 
-    void ensureSidebarStaticImage();
-    void rebuildSidebarStaticImage(float sidebarW, float scaleX, float scaleY, float renderScale);
     const juce::String& getDetectedPitchReadoutCached();
     const juce::String& getTargetNoteReadoutCached();
 

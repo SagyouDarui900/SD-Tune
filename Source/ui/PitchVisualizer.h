@@ -23,10 +23,10 @@ inline juce::String formatMidiNoteName(int midiNote)
 /**
  * Piano-roll pitch visualizer (layout spec, base window 960x600):
  *  - Left strip: 52 px mini piano keyboard (base size)
- *  - Center: 684 px pitch scope, 14 semitone lanes by default (24.7 px/lane = 1 px per
- *    4 cents), 24 semitone wide range on request. Sub-pixel input (1.25 px) and
+ *  - Center: 852 px pitch scope, 14 semitone lanes by default (22.9 px/lane),
+ *    24 semitone wide range on request. Sub-pixel input (1.25 px) and
  *    corrected (2.5 px) trajectories, unvoiced gap breaks, smooth 1st-order auto-follow.
- *  - Right meter: 48 px vertical detune meter (-50c .. +50c).
+ *  - Right meter: 56 px vertical detune meter (-50c .. +50c).
  *  - The static background (keyboard, lane bands, grid, 0-cent dotted lines) is
  *    prerendered into opaque RGB images once and blitted with drawImage; it is
  *    rebuilt only on resize, theme change, scale-mask change, range change or
@@ -47,6 +47,10 @@ public:
     static constexpr int kHistoryPoints = 3750; // 30 s of packets at 8 ms/packet
     static constexpr int kDefaultSpanSemitones = 14;
     static constexpr int kWideSpanSemitones = 24;
+    // Scope scroll direction (single switch): -1 = drag right moves toward
+    // older data (the trace follows the mouse); +1 restores the former
+    // drag-right-for-newer direction.
+    static constexpr int kScopeDragDirection = -1;
 
     PitchVisualizer(SDTuneAudioProcessor& proc, RetroLookAndFeel& laf)
         : processor(proc), lookAndFeel(laf)
@@ -55,7 +59,7 @@ public:
         const uint32_t now = juce::Time::getMillisecondCounter();
         lastPacketMs = now;
         lastVoicedPacketMs = now;
-        setOpaque(false);
+        setOpaque(true);
     }
 
     void setScaleMask(const std::array<bool, 12>& mask) noexcept
@@ -186,7 +190,14 @@ public:
         if (reviewBadgePressed && dragDistancePx > 4.0f)
             reviewBadgePressed = false;
 
-        dragRemainder += dx;
+        // Scroll sensitivity: 1 packet per on-screen packet width, so 1 px
+        // of drag moves the picture by 1 px on screen (was 1 px ~= 1 packet,
+        // about 4.3x too fast at the old width). scopeW uses the same
+        // formula as paint(), so the sensitivity tracks resizes.
+        const float s = uiScale();
+        const float scopeW = std::max(40.0f, static_cast<float>(getWidth()) - 52.0f * s - 56.0f * s);
+        const float pxPerPacket = scopeW / static_cast<float>(kScopePoints - 1);
+        dragRemainder += dx / pxPerPacket;
         const int steps = juce::roundToInt(dragRemainder);
         if (steps == 0)
             return;
@@ -200,12 +211,13 @@ public:
             enterReviewMode();
         }
 
-        // Drag right -> newer data (window moves toward live); drag left -> older data
+        // Drag right -> older data (the trace follows the mouse); drag left ->
+        // newer data. The sign lives in kScopeDragDirection (see above).
         const int64_t lo = getMinWindowEnd();
         const int64_t hi = totalWritten;
         if (lo > hi)
             return;
-        const int64_t newEnd = juce::jlimit<int64_t>(lo, hi, windowEnd + steps);
+        const int64_t newEnd = juce::jlimit<int64_t>(lo, hi, windowEnd + static_cast<int64_t>(kScopeDragDirection) * static_cast<int64_t>(steps));
         if (newEnd != windowEnd)
         {
             windowEnd = newEnd;
@@ -302,11 +314,19 @@ public:
         const auto bounds = getLocalBounds().toFloat();
 
         if (bounds.getWidth() < 40.0f || bounds.getHeight() < 20.0f)
+        {
+            // Opaque component: paint the background even on the early
+            // return so no stale content shows through.
+            g.fillAll(pal.baseBg);
             return;
+        }
 
         ensureBackgroundCache();
         if (! laneTile.isValid() || ! detuneImage.isValid())
+        {
+            g.fillAll(pal.baseBg);
             return;
+        }
 
         const float s = uiScale();
         const float pianoW  = 52.0f * s;
@@ -407,19 +427,23 @@ public:
                           pal, s);
 
         // 6. Right-end current lock markers: hollow circle = input, filled = corrected (7 px)
+        // The circles sit fully inside the scope: their centre is shifted
+        // left so the right edge (including half the stroke width) stays
+        // 1 px clear of the scope / detune divider.
         if (latestPacket.voiced != 0)
         {
             const float xEnd = scopeX + scopeW;
             const float dotR = 3.5f * s;
+            const float strokeW = sd::ui::strokeWidth(sd::ui::kLineMid, s);
+            const float cx = xEnd - dotR - strokeW * 0.5f - 1.0f * s;
 
             const float yInEnd = midiToYPos(latestPacket.pitchInMidi);
             g.setColour(pal.textMain);
-            g.drawEllipse(xEnd - dotR, yInEnd - dotR, dotR * 2.0f, dotR * 2.0f,
-                          sd::ui::strokeWidth(sd::ui::kLineMid, s));
+            g.drawEllipse(cx - dotR, yInEnd - dotR, dotR * 2.0f, dotR * 2.0f, strokeW);
 
             const float yCorrEnd = midiToYPos(latestPacket.pitchCorrected);
             g.setColour(pal.mainAccent);
-            g.fillEllipse(xEnd - dotR, yCorrEnd - dotR, dotR * 2.0f, dotR * 2.0f);
+            g.fillEllipse(cx - dotR, yCorrEnd - dotR, dotR * 2.0f, dotR * 2.0f);
         }
 
         // 7. Detune meter: dynamic fill bar + numeric readout
@@ -444,11 +468,11 @@ private:
         return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
     }
 
-    // Base canvas is 784x346 px (960x600 window); scale s = min(W/784, H/346).
+    // Base canvas is 960x320 px (960x600 window); scale s = min(W/960, H/320).
     float uiScale() const noexcept
     {
-        return std::min(static_cast<float>(getWidth()) / 784.0f,
-                        static_cast<float>(getHeight()) / 346.0f);
+        return std::min(static_cast<float>(getWidth()) / 960.0f,
+                        static_cast<float>(getHeight()) / 320.0f);
     }
 
     float midiToYPos(float midi) const noexcept
@@ -644,13 +668,15 @@ private:
                                std::max(1.0f * rs, (yBot - yTop) - 1.0f * rs));
                 }
 
-                // Scope column: black-key lane shading / allowed-scale guide band
+                // Scope column: black-key lane shading, then the
+                // allowed-scale guide band on top of it (a black key that
+                // the scale allows shows both).
                 if (black)
                 {
                     g.setColour(blackLaneFill);
                     g.fillRect(pPianoW, yTop, static_cast<float>(tileW) - pPianoW, yBot - yTop);
                 }
-                else if (allowed)
+                if (allowed)
                 {
                     g.setColour(scaleLaneFill);
                     g.fillRect(pPianoW, yTop, static_cast<float>(tileW) - pPianoW, yBot - yTop);
@@ -843,10 +869,14 @@ private:
         const float heightF = static_cast<float>(getHeight());
         const auto geo = getDetuneGeometry(detuneW, heightF, s);
 
+        // Bar and numeric readout share one clamped value (the meter's
+        // display range is -50c .. +50c), so they can never disagree.
+        const float centsClamped = juce::jlimit(-50.0f, 50.0f, latestPacket.detuneCents);
+
         if (latestPacket.voiced != 0)
         {
             // POSITIVE = sharp -> UPWARD from center; NEGATIVE = flat -> DOWNWARD
-            const float cents = juce::jlimit(-50.0f, 50.0f, latestPacket.detuneCents);
+            const float cents = centsClamped;
             const float frac  = cents / 50.0f;
             const float magH  = std::abs(frac) * geo.halfBarH;
 
@@ -868,8 +898,8 @@ private:
 
         // Numeric cent readout below the bar
         const juce::String centStr = (latestPacket.voiced != 0)
-            ? ((latestPacket.detuneCents >= 0.0f ? "+" : "")
-               + juce::String(juce::roundToInt(latestPacket.detuneCents)) + "c")
+            ? ((centsClamped >= 0.0f ? "+" : "")
+               + juce::String(juce::roundToInt(centsClamped)) + "c")
             : "---";
         g.setColour(pal.textMain);
         g.setFont(lookAndFeel.monoFont(12.0f));
@@ -900,7 +930,7 @@ private:
     uint32_t lastPacketMs = 0;
     uint32_t lastVoicedPacketMs = 0;
 
-    // Scope drag state (review scroll: 1 px ~= 1 packet)
+    // Scope drag state (review scroll: remainder in packets, not px)
     float dragLastX = 0.0f;
     float dragRemainder = 0.0f;
     float dragDistancePx = 0.0f;
@@ -922,8 +952,8 @@ private:
     std::array<bool, 12> cacheScaleMask {};
     sd::ui::ThemePalette cachePalette {};
 
-    float laneHeightQ = 24.7f; // px per semitone = tileHeightPx / 12
-    int tileHeightPx = 297;
+    float laneHeightQ = 22.9f; // px per semitone = tileHeightPx / 12
+    int tileHeightPx = 274;
 
     juce::Path inputPath;
     juce::Path targetPath;

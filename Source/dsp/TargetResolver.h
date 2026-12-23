@@ -20,7 +20,8 @@ struct TargetResolveResult
 /**
  * Modules 2 & 3: Target Pitch Resolver & Decoupled Vibrato/Trajectory Smoother
  *
- * - Calib conversion (immediate, no smoothing)
+ * - Calib conversion (immediate within this module, no smoothing here;
+ *   the caller pre-smooths calib over 5.0 ms - see PluginProcessor::calibSmooth)
  * - Priority rules:
  *     1. To MIDI && !MIDI Chord && hasActiveMidi -> absolute last MIDI note
  *     2. To MIDI && MIDI Chord  && hasActiveMidi -> snap m_in to nearest active MIDI pitch class
@@ -48,6 +49,14 @@ public:
 
         lastCachedSpeed = -1.0;
         cachedTuneAlpha = 0.0;
+        lastCachedNoteTrans = -1.0;
+        cachedGlideAlpha = 0.0;
+        // Humanize recurrence step: exp(-1 / (0.5 * sampleRate)), the
+        // per-sample factor of exp(-holdSec / 0.5).
+        humanizeExpStep = std::exp(-1.0 / (0.5 * sampleRate));
+        // Hold timer saturates at 10 s of samples (see processSample);
+        // past that the Humanize relaxation has converged (exp(-20)).
+        holdCapSamples = static_cast<int>(std::round(sampleRate * 10.0));
         reset();
     }
 
@@ -63,6 +72,11 @@ public:
         mGlidePrev = 69.0;
         prevMTargetForHold = 69.0f;
         samplesSinceTargetChange = 0;
+        // Glide-coefficient cache and Humanize recurrence state restart
+        // with the pitch state; the step itself is set by prepare().
+        lastCachedNoteTrans = -1.0;
+        cachedGlideAlpha = 0.0;
+        humanizeExpState = 1.0;
     }
 
     static uint8_t resolveActiveMode(bool tuneScale, bool tuneMidi, bool tuneChord, bool hasMidiNote) noexcept
@@ -203,6 +217,7 @@ public:
             // the new target and the Humanize hold timer restarts.
             mGlidePrev = static_cast<double>(mTarget);
             samplesSinceTargetChange = 0;
+            humanizeExpState = 1.0;
             prevMTargetForHold = mTarget;
         }
         else if (std::abs(mTarget - prevMTargetForHold) >= 0.5f)
@@ -211,11 +226,17 @@ public:
             // Humanize hold timer. The glide keeps its state so the
             // transition from the previous note glides smoothly.
             samplesSinceTargetChange = 0;
+            humanizeExpState = 1.0;
             prevMTargetForHold = mTarget;
         }
         else
         {
-            ++samplesSinceTargetChange;
+            // Saturating increment: the hold timer only feeds the
+            // Humanize relaxation, which has converged by 10 s
+            // (exp(-20) ~= 2e-9). Without the cap the signed int
+            // overflows after ~3.1 h at 192 kHz (~12.4 h at 48 kHz).
+            if (samplesSinceTargetChange < holdCapSamples)
+                ++samplesSinceTargetChange;
         }
 
         // 1. 6.0 Hz LPF skeleton trajectory & vibrato separation
@@ -230,9 +251,17 @@ public:
         double mGlide = static_cast<double>(mTarget);
         if (noteTransRatio > 0.0)
         {
-            const double tauMs = 200.0 * noteTransRatio;
-            const double glideAlpha = std::exp(-1.0 / (tauMs * 0.001 * sampleRate));
-            mGlide = glideAlpha * mGlidePrev + (1.0 - glideAlpha) * static_cast<double>(mTarget);
+            // Glide coefficient cache, same 1.0e-7 tolerance as the
+            // TuneSpeed cache below: the coefficient is a pure function
+            // of noteTransRatio and sampleRate (the latter only changes
+            // in prepare(), which invalidates the cache).
+            if (std::abs(noteTransRatio - lastCachedNoteTrans) > 1.0e-7)
+            {
+                const double tauMs = 200.0 * noteTransRatio;
+                cachedGlideAlpha = std::exp(-1.0 / (tauMs * 0.001 * sampleRate));
+                lastCachedNoteTrans = noteTransRatio;
+            }
+            mGlide = cachedGlideAlpha * mGlidePrev + (1.0 - cachedGlideAlpha) * static_cast<double>(mTarget);
         }
         mGlidePrev = mGlide;
 
@@ -260,10 +289,16 @@ public:
         const double humanizeRatio = std::clamp(static_cast<double>(humanizePct) * 0.01, 0.0, 1.0);
         double relax = 0.0;
         if (humanizeRatio > 0.0)
-        {
-            const double holdSec = static_cast<double>(samplesSinceTargetChange) / sampleRate;
-            relax = humanizeRatio * (1.0 - std::exp(-holdSec / 0.5));
-        }
+            relax = humanizeRatio * (1.0 - humanizeExpState);
+        // Advance the recurrence every voiced sample, whether or not
+        // Humanize is currently on: humanizeExpState tracks
+        // exp(-holdSec / 0.5), so gating the advance on the ratio would
+        // leave a stale 1.0 behind and the relaxation would ramp from 0
+        // over ~0.5 s when Humanize is turned on mid-note instead of
+        // applying the already-converged value at once. The advance
+        // stops at the hold cap, where the value has converged.
+        if (samplesSinceTargetChange < holdCapSamples)
+            humanizeExpState *= humanizeExpStep;
         const double mSmoothed   = mTrack + (1.0 - nuanceRatio) * deltaVib;
         const double mCorrected  = static_cast<double>(mIn) + amountRatio * (1.0 - relax) * (mSmoothed - static_cast<double>(mIn));
 
@@ -275,12 +310,27 @@ public:
     }
 
     bool getHasValidPitchState() const noexcept { return hasValidPitchState; }
+    // Test hook for the saturating hold timer (P1-4 (c)).
+    int getSamplesSinceTargetChangeForTest() const noexcept { return samplesSinceTargetChange; }
 
 private:
     double sampleRate      = 48000.0;
     double vibAlpha        = 0.9992;
     double lastCachedSpeed = -1.0;
     double cachedTuneAlpha = 0.0;
+    // Note Transition glide-coefficient cache (same 1.0e-7 tolerance as
+    // the TuneSpeed cache). Invalidated by prepare()/reset().
+    double lastCachedNoteTrans = -1.0;
+    double cachedGlideAlpha = 0.0;
+    // Humanize recurrence: humanizeExpState tracks exp(-holdSec / 0.5)
+    // and advances by humanizeExpStep per voiced sample. The step is a
+    // pure function of the sample rate, set once by prepare().
+    double humanizeExpState = 1.0;
+    double humanizeExpStep = 1.0;
+    // Hold-timer cap (10 s of samples, set by prepare()). The
+    // Humanize relaxation has converged by then, so stopping the
+    // counter (and the recurrence advance) changes nothing audible.
+    int holdCapSamples = 480000;
 
     bool   hasValidPitchState = false;
     double mCorePrev          = 69.0;

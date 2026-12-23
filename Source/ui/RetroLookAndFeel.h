@@ -53,7 +53,7 @@ inline void addRosetteCell(juce::Path* accentFill, juce::Path* lightFill,
  *  - Strictly opaque solid surfaces (no blur, no shadows, no translucency)
  *  - Butt-capped rotary value arcs (unipolar or center-zero bipolar) + 9 dot scale ticks
  *  - Opaque center cap + pivot dot + straight needle
- *  - Crisp capsule buttons (including black-key variant for 12-note keyboard)
+ *  - Crisp chamfered-corner buttons (including black-key variant for 12-note keyboard)
  *  - Fixed Light / Orange palette; Audiowide (display) + Share Tech Mono (body)
  */
 class RetroLookAndFeel : public juce::LookAndFeel_V4
@@ -181,7 +181,7 @@ public:
         const float center = juce::jlimit(0.0f, 1.0f,
             static_cast<float>(static_cast<double>(slider.getProperties().getWithDefault("bipolarCenter", 0.5))));
         // Priority 15: snap the knob centre in physical pixels at the
-        // display scale (same clamp as the sidebar image cache).
+        // display scale (same 1..4 clamp as the visualizer cache).
         const float renderScale = juce::jlimit(1.0f, 4.0f,
             juce::Component::getApproximateScaleFactorForComponent(&slider));
 
@@ -197,38 +197,37 @@ public:
     {
         const auto& p = getCurrentPalette();
         const auto bounds = button.getLocalBounds().toFloat().reduced(0.8f);
-        const float w = bounds.getWidth();
-        const float h = bounds.getHeight();
-        // Corner radius cap: tall narrow buttons (piano black keys) must not
-        // collapse into ellipses, so the radius is limited by width as well
-        // as height. The sidebar pill keeps its half-height radius, capped
-        // by a quarter of the width.
-        const float corner = std::min(h * 0.5f, w * 0.25f); // sidebar variant
-        const float rad = juce::jmin(5.0f * uiScale, w * 0.25f, h * 0.45f);
+        // Chamfered corners (header-band style, kChamfer) instead of the
+        // former large rounded corners, so buttons and header bands share
+        // one corner shape. Badges are drawn in paint(), not here, and
+        // keep their pill shape. The chamfer is clamped to the button
+        // size (chamferedRectPath cuts the top-right corner only, like
+        // the header bands).
+        const float chamfer = juce::jmin(sd::ui::kChamfer * uiScale,
+                                         bounds.getWidth() * 0.45f, bounds.getHeight() * 0.45f);
+        const juce::Path shape = sd::ui::chamferedRectPath(bounds, chamfer);
+        auto fillShape = [&](const juce::Colour& c) { g.setColour(c); g.fillPath(shape); };
+        auto strokeShape = [&](const juce::Colour& c, float w)
+        {
+            g.setColour(c);
+            g.strokePath(shape, juce::PathStrokeType(w));
+        };
         const bool isOn = button.getToggleState();
-        const bool onSidebar   = static_cast<bool>(button.getProperties().getWithDefault("onSidebar", false));
         const bool isBlackKey  = static_cast<bool>(button.getProperties().getWithDefault("pianoBlackKey", false));
+        const bool isPianoKey  = static_cast<bool>(button.getProperties().getWithDefault("pianoKey", false));
         const bool isDimmed    = static_cast<bool>(button.getProperties().getWithDefault("moduleBypassed", false));
         const bool isDark      = static_cast<bool>(button.getProperties().getWithDefault("darkStyle", false));
 
-        if (onSidebar)
+        // LED bar for piano keys in the ON state: 3 px high, 60% of the
+        // key width, at the bottom edge.
+        auto drawLedBar = [&]()
         {
-            if (isOn)
-            {
-                g.setColour(shouldDrawButtonAsDown ? p.subDecor : p.textInverted);
-                g.fillRoundedRectangle(bounds, corner);
-                g.setColour(p.textInverted);
-                g.drawRoundedRectangle(bounds, corner, sd::ui::kFrameLine * uiScale);
-            }
-            else
-            {
-                g.setColour(shouldDrawButtonAsHighlighted ? p.headerBandBg : p.sidebarBg);
-                g.fillRoundedRectangle(bounds, corner);
-                g.setColour(p.textInverted);
-                g.drawRoundedRectangle(bounds, corner, sd::ui::kFrameLine * uiScale);
-            }
-            return;
-        }
+            const float ledH = 3.0f * uiScale;
+            const float ledW = bounds.getWidth() * 0.6f;
+            g.setColour(p.mainAccent);
+            g.fillRect(bounds.getCentreX() - ledW * 0.5f,
+                       bounds.getBottom() - 2.0f * uiScale - ledH, ledW, ledH);
+        };
 
         if (isDimmed)
         {
@@ -238,10 +237,9 @@ public:
             // neutral borderLine fill; ON adds a mainAccent frame
             // (kLineMid) and textMain text, OFF a borderLine frame
             // and textDisabled text (see drawButtonText).
-            g.setColour(p.borderLine);
-            g.fillRoundedRectangle(bounds, rad);
-            g.setColour(isOn ? p.mainAccent : p.borderLine);
-            g.drawRoundedRectangle(bounds, rad, sd::ui::strokeWidth(sd::ui::kLineMid, uiScale));
+            fillShape(p.borderLine);
+            strokeShape(isOn ? p.mainAccent : p.borderLine,
+                        sd::ui::strokeWidth(sd::ui::kLineMid, uiScale));
             return;
         }
 
@@ -249,51 +247,68 @@ public:
         {
             if (isOn)
             {
-                // Darker accent fill with a bright accent rim: still reads as a
-                // black key, but distinct from both the white-key ON fill and
-                // the black-key OFF fill
-                g.setColour(shouldDrawButtonAsDown ? p.headerBandBg
-                                                   : p.mainAccent.darker(0.35f));
-                g.fillRoundedRectangle(bounds, rad);
-                g.setColour(p.mainAccent);
-                g.drawRoundedRectangle(bounds, rad, sd::ui::kFrameLine * uiScale);
+                // Dark brown-black fill (not full orange) + LED bar; the
+                // text is white (see drawButtonText).
+                fillShape(shouldDrawButtonAsDown ? p.headerBandBg.darker(0.25f) : p.headerBandBg);
+                drawLedBar();
             }
             else
             {
-                g.setColour(shouldDrawButtonAsHighlighted ? p.headerBandBg : p.textMain);
-                g.fillRoundedRectangle(bounds, rad);
-                g.setColour(p.borderLine);
-                g.drawRoundedRectangle(bounds, rad, sd::ui::kFrameLine * uiScale);
+                fillShape(shouldDrawButtonAsHighlighted ? p.headerBandBg : p.textMain);
+                strokeShape(p.borderLine, sd::ui::kFrameLine * uiScale);
             }
             return;
         }
 
-        // Standard button (SD-EQ v1.1.3): ON = accent fill, OFF = baseBg fill
-        // with an accent outline.
+        if (isPianoKey)
+        {
+            // White keys: ON keeps a white fill with an orange frame +
+            // LED bar (no full-orange fill); OFF is a plain white key.
+            if (isOn)
+            {
+                fillShape(p.baseBg);
+                strokeShape(p.mainAccent, sd::ui::strokeWidth(sd::ui::kLineMid, uiScale));
+                drawLedBar();
+            }
+            else
+            {
+                fillShape(shouldDrawButtonAsHighlighted || shouldDrawButtonAsDown
+                              ? p.headerBandBg : p.baseBg);
+                strokeShape(p.borderLine, sd::ui::kFrameLine * uiScale);
+            }
+            return;
+        }
+
+        // Standard button (SD-EQ v1.1.3): fill and outline follow the
+        // isOn / highlighted / down combination. OFF + hover/down fills
+        // dark headerBandBg, so drawButtonText() pairs it with
+        // textInverted text (see below).
         const juce::Colour accent = isDark ? p.textMain : p.mainAccent;
         const juce::Colour border = button.isEnabled() ? accent : p.borderLine;
 
-        g.setColour(isOn ? border : p.baseBg);
-        g.fillRoundedRectangle(bounds, rad);
+        if (isOn)
+            fillShape(shouldDrawButtonAsDown ? border.darker(0.25f) : border);
+        else
+            fillShape(shouldDrawButtonAsDown ? p.headerBandBg.darker(0.15f)
+                        : shouldDrawButtonAsHighlighted ? p.headerBandBg : p.baseBg);
         if (!isOn)
-        {
-            g.setColour(border);
-            g.drawRoundedRectangle(bounds, rad, sd::ui::kFrameLine * uiScale);
-        }
+            strokeShape(border, sd::ui::kFrameLine * uiScale);
 
         // Priority 24: single-action buttons (no state, marked with
-        // the "singleAction" property) carry a filled triangle in
-        // the top-right corner so they read as momentary actions,
-        // distinct from state toggles. The marker sits inside the
-        // corner, clear of the centred text.
+        // the "singleAction" property) carry a filled ▼ marker at the
+        // right end, centred vertically, so they read as momentary
+        // actions, distinct from state toggles. The marker sits
+        // inside the button, clear of the centred text.
         if (static_cast<bool>(button.getProperties().getWithDefault("singleAction", false)))
         {
-            const float inset = 1.5f * uiScale;
-            const float leg = 7.5f * uiScale;
+            const float markerW = 8.0f * uiScale;
+            const float markerH = 6.0f * uiScale;
+            const float rx = bounds.getRight() - 6.0f * uiScale;
+            const float cy = bounds.getCentreY();
             juce::Path marker;
-            marker.addTriangle(bounds.getRight() - inset - leg, bounds.getY() + inset,
-                               bounds.getRight() - inset, bounds.getY() + inset,
-                               bounds.getRight() - inset, bounds.getY() + inset + leg);
+            marker.addTriangle(rx - markerW, cy - markerH * 0.5f,
+                               rx, cy - markerH * 0.5f,
+                               rx - markerW * 0.5f, cy + markerH * 0.5f);
             g.setColour(p.mainAccent);
             g.fillPath(marker);
         }
@@ -304,37 +319,39 @@ public:
     {
         const auto& p = getCurrentPalette();
         const bool isOn       = button.getToggleState();
-        const bool onSidebar  = static_cast<bool>(button.getProperties().getWithDefault("onSidebar", false));
         const bool isBlackKey = static_cast<bool>(button.getProperties().getWithDefault("pianoBlackKey", false));
         const bool isDimmed   = static_cast<bool>(button.getProperties().getWithDefault("moduleBypassed", false));
         const bool isDark     = static_cast<bool>(button.getProperties().getWithDefault("darkStyle", false));
 
-        // Priority 19: text on orange fills (sidebarBg / mainAccent)
+        // Priority 19: text on orange fills (mainAccent)
         // is textMain; white text stays only on the dark
         // headerBandBg / textMain fills. Dimmed (muted-module)
         // buttons follow priority 10: ON = textMain, OFF =
         // textDisabled, matching the frame colours above.
-        if (onSidebar)
-        {
-            // ON fill is textInverted; OFF fill is sidebarBg, or
-            // headerBandBg while highlighted.
-            g.setColour((!isOn && shouldDrawButtonAsHighlighted) ? p.textInverted : p.textMain);
-        }
-        else if (isDimmed)
+        // Piano keys: black keys always sit on a dark fill
+        // (headerBandBg ON, textMain OFF), so the text is always
+        // white. White keys sit on baseBg except while hovered or
+        // pressed (headerBandBg fill), when the text turns white.
+        // Standard buttons: OFF + hover/down also fills dark
+        // headerBandBg, so the text turns white there too.
+        if (isDimmed)
             g.setColour(isOn ? p.textMain : p.textDisabled);
         else if (isBlackKey)
-        {
-            // ON fill is darkened mainAccent (headerBandBg while
-            // down); OFF fill is textMain (headerBandBg while
-            // highlighted). Only the ON, not-down state sits on
-            // orange.
-            g.setColour((isOn && !shouldDrawButtonAsDown) ? p.textMain : p.textInverted);
-        }
+            g.setColour(p.textInverted);
         else if (!button.isEnabled())
             g.setColour(p.textDisabled);
+        else if (static_cast<bool>(button.getProperties().getWithDefault("pianoKey", false)))
+            // White key: ON sits on baseBg (dark text); OFF + hover/down
+            // sits on headerBandBg (white text).
+            g.setColour(isOn ? p.textMain
+                             : (shouldDrawButtonAsHighlighted || shouldDrawButtonAsDown)
+                                   ? p.textInverted : p.textMain);
         else
-            // ON fill is mainAccent (textMain for darkStyle buttons).
-            g.setColour(isOn ? (isDark ? p.textInverted : p.textMain) : p.textMain);
+            // ON fill is mainAccent (textMain for darkStyle buttons);
+            // OFF + hover/down fill is headerBandBg (white text).
+            g.setColour(isOn ? (isDark ? p.textInverted : p.textMain)
+                             : (shouldDrawButtonAsHighlighted || shouldDrawButtonAsDown)
+                                   ? p.textInverted : p.textMain);
 
         // Font size cap: tall buttons (piano black keys) must not grow the
         // text until it ellipsizes. fs is derived from the physical button

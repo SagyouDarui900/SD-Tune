@@ -31,6 +31,8 @@ struct FactoryPreset
     float t2Fine;       // -100..+100 cent
     float t2Shift;      // -12..+12 st
     bool  t2Presv;
+    float humanize;     // 0..100 %
+    float noteTrans;    // 0..100 %
 };
 
 inline constexpr std::array<bool, 12> kChromaticMask = {
@@ -44,7 +46,7 @@ inline constexpr FactoryPreset kFactoryPresets[] = {
         true, false, false, kChromaticMask,
         0.0f, -60.0f, 0.0f,
         0.0f,  0.0f,  0, 0.0f, 0.0f, true,
-        -60.0f, 0.0f, 0, 0.0f, 0.0f, true
+        -60.0f, 0.0f, 0, 0.0f, 0.0f, true, 0.0f, 0.0f
     },
     {
         "KEROVEE HARD",
@@ -52,7 +54,7 @@ inline constexpr FactoryPreset kFactoryPresets[] = {
         true, false, false, kChromaticMask,
         0.0f, -60.0f, 0.0f,
         0.0f,  0.0f,  0, 0.0f, 0.0f, true,
-        -60.0f, 0.0f, 0, 0.0f, 0.0f, true
+        -60.0f, 0.0f, 0, 0.0f, 0.0f, true, 0.0f, 0.0f
     },
     {
         "NATURAL VOCAL",
@@ -60,7 +62,7 @@ inline constexpr FactoryPreset kFactoryPresets[] = {
         true, false, false, kChromaticMask,
         0.0f, -60.0f, 0.0f,
         0.0f,  0.0f,  0, 0.0f, 0.0f, true,
-        -60.0f, 0.0f, 0, 0.0f, 0.0f, true
+        -60.0f, 0.0f, 0, 0.0f, 0.0f, true, 0.0f, 0.0f
     },
     {
         "OCTAVE DOUBLE",
@@ -68,7 +70,7 @@ inline constexpr FactoryPreset kFactoryPresets[] = {
         true, false, false, kChromaticMask,
         0.0f, -60.0f, 0.0f,
         0.0f,   0.0f,  0, 0.0f, 0.0f, true,
-        -6.0f,  0.0f, -12, 0.0f, 0.0f, true
+        -6.0f,  0.0f, -12, 0.0f, 0.0f, true, 0.0f, 0.0f
     },
     {
         "3RD HARMONY",
@@ -76,7 +78,7 @@ inline constexpr FactoryPreset kFactoryPresets[] = {
         true, false, false, kChromaticMask,
         0.0f, -60.0f, 0.0f,
         0.0f, -20.0f, 0, 0.0f, 0.0f, true,
-        -4.5f, 20.0f, 4, 0.0f, 1.5f, true
+        -4.5f, 20.0f, 4, 0.0f, 1.5f, true, 0.0f, 0.0f
     },
     {
         "FORMANT SHIFT",
@@ -84,7 +86,7 @@ inline constexpr FactoryPreset kFactoryPresets[] = {
         true, false, false, kChromaticMask,
         0.0f, -60.0f, 0.0f,
         0.0f,  0.0f,  5, 0.0f, 0.0f, false,
-        -60.0f, 0.0f, 0, 0.0f, 0.0f, true
+        -60.0f, 0.0f, 0, 0.0f, 0.0f, true, 0.0f, 0.0f
     }
 };
 

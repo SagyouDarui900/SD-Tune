@@ -109,19 +109,20 @@ jobs:
 
           Windows 64-bit VST3. Unzip and copy SD-Tune.vst3 to your VST3 folder, then rescan in your DAW.
 
-          Changes in v1.1.0:
-          - Key/scale lock (new `scale_lock` parameter, on by default): while on, applying a factory preset keeps the 12-note switches; while off, the preset overwrites them with chromatic as before. Applies to both the host `setCurrentProgram` path and the UI. The `LOCK` toggle sits next to the SCALE PRESET buttons.
-          - Scale presets expanded from 16 to 23 (added Dorian, Phrygian, Lydian, Mixolydian, Locrian, Blues, Harmonic Major).
-          - A/B slots are now persisted with the project (state schema v1 to v2).
-          - CI now validates the VST3 with pluginval strictness 5.
-          - Humanize (0-100%, default 0) and Note Transition (0-100%, default 0), controllable via host automation (no panel knobs).
-          - Low-latency modes: 16 ms (default) / 8 ms / 4 ms. YIN accuracy is the same, but below about 255 Hz the epoch search window breaks down at 4 ms, so low notes may sound worse — see the README.
-          - `Calib` (5.0 ms) and Tone 1 / Tone 2 `Trans` (3.0 ms) smoothing (short ramps, not a true dual-path crossfade).
-          - Manufacturer code unified to `SgDr`; two-layer license wording (MIT source / AGPLv3 for the JUCE-linked binary).
+          Changes in v1.1.1 (fixes for the 2026-12-23 code review, 33 items):
+          - Latency-mode switching is now deferred to the message thread: `getLatencySamples()` no longer changes inside `processBlock`; the pending mode is applied with `suspendProcessing` around `prepareToPlay`. Rapid switches apply only the latest mode.
+          - Applying a factory preset now resets Humanize and Note Transition to 0%.
+          - CalibControl double-click assignment is reversed: plain double-click resets to 440.0 Hz, Shift+double-click opens text input.
+          - Scope scroll direction is reversed (drag right for older data, 1 px = 1 px) and the scope no longer auto-enters REVIEW while the host is playing.
+          - UI redesign: left sidebar removed, two-row header, wider scope (688 px to 852 px), 240 px x 4-column decks, Humanize / Note Transition knobs on screen, rebuilt 1. SCALE & TUNE TO panel with integrated keyboard.
+          - Knob numeric input now uses a strict parser: invalid input keeps the current value.
+          - The `hpf50` filter is now double precision; Note Transition glide coefficient is cached and Humanize uses a recurrence instead of per-sample exp.
+          - Limiter gain reduction is now shown by a LIM indicator in the header.
+          - SDCommonUI.h synced with the master copy (bipolar center marker overflow and `kKnobLitThreshold` unit mix-up fixed).
 
           Notes:
-          - With the key/scale lock on by default, factory presets no longer reset the 12-note switches to chromatic.
-          - The manufacturer code change (`Sdau` to `SgDr`) may require existing projects to rescan the plugin.
+          - The scope scroll direction changed; check the direction on a real device.
+          - The manufacturer code is `SgDr` (unchanged from v1.1.0); existing projects may need to rescan the plugin.
           "@
           $notes | Out-File -Encoding utf8 release-notes.md
           gh release create "${{ github.ref_name }}" --title "SD-Tune ${{ github.ref_name }}" --notes-file release-notes.md "SD-Tune-${{ github.ref_name }}-win64-vst3.zip" "SD-Tune-${{ github.ref_name }}-win64-setup.exe"

@@ -1,0 +1,29 @@
+# Changelog
+
+## v1.1.1 (2026-12-24)
+
+2026-12-23 の総合コードレビュー（33 件）に対する修正。未リリース。
+
+- レイテンシモードの切替をメッセージスレッドへ移した（`AsyncUpdater` 経由。`processBlock` は保留中のモードだけを記録し、`handleAsyncUpdate` で `suspendProcessing` を挟んで `prepareToPlay` を呼ぶ。連続した切替は最新のモードだけが適用される）。`getLatencySamples()` は `processBlock` 内では変わらなくなる。
+- 全出力ミュートの立ち上がりで最後の有声結果を消去し（P0-2 (a)）、最初のスキップサンプルで旧グレインの残存区間 `[nRef, nRef + 2*hMax]` を `weightRing` 込みでクリアし（P0-2 (b)）、`updateEpochs()` 内で EPOCH チェーンの再シード条件を `getLatestEpoch() < nRef - 2*cachedStepHi` とした（P0-2 (c)）。
+- ノブの数値入力を厳密なパーサーに置き換えた（`tryParseDouble`／`tryParseDoubleWithSuffix`。不正入力は現在値を維持する。`parseDb`／`parsePan`／`parseStandardUnitValue` の 10 系統（`master_vol` を含む）と `CalibControl::applyLabelText()` に適用した。HUMANIZE／NOTE TRANS の「%」接尾辞の受け付けも含む）。`"-3.5dB"`（スペースなし）や `"L 12"` も受け付けられる（計画書の文言よりやや広い。確認の対象）。
+- `Tone 2 Level` ノブのミュート時グレーアウトを解除した（`setBypassState` を `false` に統一。Tone 1／BYP LVL と同じ扱い）。
+- エディタメンバに `juce::TooltipWindow` を追加した（`setTooltip()` の呼び出しはあったが生成がなかった）。
+- `CalibControl` を差分ドラッグ化した（縦方向のみ。Alt／Ctrl／ポップアップのガード、ホイール 0.1 Hz・Shift 時 0.01 Hz、右クリックメニュー）。ダブルクリックの割り当てを逆にした（通常＝440.0 Hz へリセット、Shift＋ダブルクリック＝入力を開く。挙動変更）。
+- ファクトリープリセット 6 個すべてに `humanize`／`note_trans` を 0.0f で追加し、プリセット適用で両方が 0% へ戻るようにした。
+- レイテンシ／サンプルレートをアトミック化し、状態読み込み時の修復を `sanitizeSlotStateTree()` へ統一した（`replaceState()` の前に修復し、読み込み時のホスト通知をなくした）。
+- `hpf50` だけを `BiquadD`（倍精度）化した（予防的な変更。検証で実測した偏差は最大 0.02 dB）。Note Transition のグライド係数をキャッシュし、Humanize の指数計算を漸化式に置き換えた（0% からの持ち上げ時も旧式と一致するよう、漸化式の更新は `humanizeRatio > 0.0` の条件の外へ出した。比較テスト `testHumanizeRecurrenceMatchesDirectExp` で 1.2M サンプル（常時 100% と 0% からの持ち上げ）を旧式（直接 exp）と比べ、全サンプルが float レベルで一致した。double での最大差分 3.8e-6 は `mCorrected` の float 化によるもの）。ホールドタイマーは 10 秒上限付きの飽和加算とした（192 kHz で約 3.1 時間のオーバーフローがなくなる）。
+- スコープの黒鍵レーンに shading の上にガイド帯を重ねて描くようにした。ホスト再生中は REVIEW へ自動突入しなくなった（playhead を取得できないホストでは再生中とみなすため自動突入しない。手動のドラッグ突入は可能）。スコープのスクロール感度を 1 px＝1 px にし、方向を反転した（右ドラッグで古いデータ。`kScopeDragDirection` で切り替えられる。設計判断のため実機確認で方向を確認する）。デチューン表示を ±50c でクランプした（バーと数値が一致する。真値は表示されなくなる）。TARGET NOTE の整数丸めは存在しなかったため対象外（新ヘッダーでは TARGET 表示は音名のみとし、Hz 値は CALIB コントロールで表示する）。
+- 標準ボタンにホバー・押下フィードバックを付けた。`RetroSlider::mouseUp()` のドラッグ終了漏れを修正した（左ドラッグ中に右ボタンを押したまま左を離す場合にだけ起きる）。
+- リミッターの GR を `getLimiterGrDb()` で公開し、ヘッダー 2 段目に LIM インジケータを追加した（GR が 0.01 dB を超えると点灯。バイパス時は 0 dB にリセットされる）。
+- `PitchVisualizer` を `setOpaque(true)` 化し、早期 return の前に背景を塗るようにした。ロックマーカーの円を約 5.4 px 左へ移動し、デチューン列へのはみ出しをなくした。
+- `JUCE_DISPLAY_SPLASH_SCREEN=0` を `CMakeLists.txt` から除去した（JUCE 8 では不要なだけでなくコンパイラ警告になる）。
+- UI をリデザインした（左サイドバーを廃止し、2 段ヘッダー化。スコープ 688 px→852 px。デッキは 240 px×4 列。HUMANIZE／NOTE TRANS ノブを画面に追加した。1. SCALE & TUNE TO パネルは一体型鍵盤、面取り角の統一、オレンジ全面塗りの削減（14/17→2/17）、PRESET／LOCK と MIDI／CHORD の境界整合、MIDI–CHORD 接続線。仕様タグは 2 段目ヘッダーへ移設し、「PITCH & HARMONY」の副題行はなくなった）。
+- `Source/ui/SDCommonUI.h` を正本と同期した（共通欠陥 2 件：バイポーラ中心マーカーのはみ出し、`kKnobLitThreshold` の単位混用。md5 一致を確認済み）。
+- README（日本語版・英語版）を更新した（パラメータ表に 4 行追加。総数は 38 個。低遅延モードの説明を PSOLA 安全読込幅と EPOCH 探索窓の崩壊（両方とも同じ 255.3 Hz 閾値）に訂正。ディレクトリ構成に `SDCommonUI.h` を追加。操作表に 5 行追加。HUMANIZE／NOTE TRANS の記述をデッキのノブに合わせた。`LAT` ボタンの位置記述を「ヘッダー 2 段目」に直した）。
+- 回帰テストを追加した（`testMutedGrainTailCleared`、`testStaleEpochChainReseeds`、`testHoldTimerSaturates`、`testFactoryPresetHumanizeDefaults`、`testLatencyModeDeferredApply`、`testFactoryPresetResetsHumanizeNoteTrans`、`testLimiterGrPublished`、`testHumanizeRecurrenceMatchesDirectExp`、パーサー単体テスト `StrictParseTest`（36 ケース）。このうち元の6件（`testLimiterGrPublished` を除く）は修正前コードで失敗することをスクラッチで確認済み。`testHumanizeRecurrenceMatchesDirectExp` は旧式との一致を保証するもので、修正前コードでは旧式そのもののため通る（ゲート版に対しては持ち上げ時に最大約0.05の差で失敗する）。`StrictParseTest` は旧意味のスタブ（先頭の数値だけ読み取り、末尾のゴミを無視し、失敗時0.0）で最初の厳密ケース（`"12abc"`）で失敗することをスクラッチで確認済み。ヘッダーが新設のため修正前コードではコンパイルできない）。
+- IntegrationTest からレイテンシ切替の非同期更新を同期的に適用するためのテスト用フック `applyPendingLatencyModeNow()` をプロセッサに追加した（製品コードからは呼ばれない。`AsyncUpdater` は private 継承のためテスト側からは呼べない。`JUCE_ASSERT_MESSAGE_THREAD` を付け、メッセージスレッド以外からの呼び出しを防ぐ。オーディオスレッドから呼ぶと `suspendProcessing` でデッドロックするため）。
+- サイドバー廃止の残り物だった `onSidebar` 分岐を除去した（設定する箇所がなくなったデッドコード）。
+- `processBlockBypassed` からも playhead を更新するようにし、バイパス中の再生状態が古くならないようにした（既定値は引き続き再生中とみなす。playhead がない場合も再生中とみなす保守的な選択）。
+- 別途検討事項：`prepareToPlay()` 1 回のゼロクリア量は約 1.87 MB（`PitchDetector::reset()` を 2 回呼ぶためリングが 2 回ゼロクリアされる重複がある。P0-1 の範囲外のため変更していない）。
+- 判別テストなし：P0-2 (a)、P1-3、P1-4 (a)、P2-a、P2-b／`isHostPlaying()`（既存のピッチ精度テストで守るか、出力同一性による設計上の理由）。P0-2 (a) は IntegrationTest からも観測できない（ミュート中は `pushSample` が false を返すためテレメトリが更新されない）。

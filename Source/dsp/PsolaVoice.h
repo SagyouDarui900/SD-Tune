@@ -70,6 +70,11 @@ public:
     bool updatedForSample(int64_t nWrite) const noexcept { return lastUpdateStamp == nWrite; }
     bool hasValidEpoch() const noexcept { return validEpoch; }
 
+    // Test hook: iterations of the catch-up loop in the last
+    // updateEpochs() call (one peak search per iteration; the seed
+    // search is not counted). Used by the stale-chain regression test.
+    int getLastCatchUpIterationsForTest() const noexcept { return lastCatchUpIterations; }
+
     // Closest epoch to targetTime within [minSafeEpoch, maxSafeEpoch],
     // with the newer epoch winning a tie. Binary search over the
     // monotonically increasing epochs (logical order oldest -> newest);
@@ -214,6 +219,21 @@ private:
             cachedStepT0 = T0;
         }
 
+        // Stale chain guard: if the newest epoch is more than
+        // 2 * cachedStepHi (~2.4 * T0) behind nRef, the chain predates
+        // a mute (or another gap) and catching up sample by sample
+        // would cost up to 256 peak searches in one call. Drop the
+        // chain so the seed branch below re-establishes a fresh epoch
+        // in [nRef - 1.20*T0, nRef - 0.80*T0] from the rings, which
+        // stayed warm during the mute. Short gaps below the threshold
+        // still use the catch-up loop below as a backstop.
+        if (validEpoch && getLatestEpoch() < nRef - 2 * cachedStepHi)
+        {
+            validEpoch    = false;
+            epochWriteIdx = 0;
+            epochCount    = 0;
+        }
+
         if (!validEpoch)
         {
             int64_t sLo = nRef - cachedStepHi;
@@ -230,6 +250,7 @@ private:
         const int64_t maxStep = std::max<int64_t>(minStep + 2, cachedStepHi);
 
         int safety = 0;
+        lastCatchUpIterations = 0;
         while (safety < 256)
         {
             const int64_t prev = getLatestEpoch();
@@ -242,6 +263,7 @@ private:
             const int64_t pk = findPeakInWindow(bpfRing, clampedLo, nextHi);
             pushEpoch(pk);
             ++safety;
+            ++lastCatchUpIterations;
         }
     }
 
@@ -257,6 +279,9 @@ private:
     double  cachedStepT0 = -1.0;
     int64_t cachedStepLo = 0;
     int64_t cachedStepHi = 0;
+
+    // Test hook (see getLastCatchUpIterationsForTest).
+    int lastCatchUpIterations = 0;
 };
 
 /**
@@ -328,6 +353,7 @@ public:
         nextSynthTime = 0.0;
         lastValidT0   = sampleRate / 220.0;
         toutCacheValid = false;
+        wasSkipping = false;
     }
 
     // Full epoch reset: clears the (possibly shared) tracker chain and
@@ -372,6 +398,24 @@ public:
             // from the epoch chain (the shared chain keeps running for the
             // other voice; this voice joins it again on unmute).
             epochJoined = false;
+            if (!wasSkipping)
+            {
+                // First muted sample: clear the tail of grains written
+                // before the mute. A grain placed at synthCenter < nRef + H
+                // writes up to synthCenter + H, i.e. up to about nRef + 2H
+                // (H <= hMax), so the range is [nRef, nRef + 2 * hMax].
+                // weightRing is cleared too: a surviving weight would be
+                // reused by the normalized-OLA readout on unmute.
+                const int64_t clearEnd = nRef + 2LL * static_cast<int64_t>(hMax);
+                for (int64_t idx = nRef; idx <= clearEnd; ++idx)
+                {
+                    const size_t slot = static_cast<size_t>(idx & kOutputRingMask);
+                    outRingL[slot]   = 0.0f;
+                    outRingR[slot]   = 0.0f;
+                    weightRing[slot] = 0.0f;
+                }
+            }
+            wasSkipping = true;
             outRingL[outSlot]   = 0.0f;
             outRingR[outSlot]   = 0.0f;
             weightRing[outSlot] = 0.0f;
@@ -379,6 +423,7 @@ public:
             outR = 0.0f;
             return;
         }
+        wasSkipping = false;
 
         if (voiced && f0Hz > 0.0f)
         {
@@ -667,6 +712,10 @@ private:
     EpochTracker  internalTracker;
     EpochTracker* tracker = &internalTracker;
     bool          epochJoined = false;
+    // True while consecutive processSample() calls take the muted
+    // (skipSynthesisLoop) branch; the grain-tail clear above runs only
+    // on the first muted sample. Reset by reset().
+    bool          wasSkipping = false;
 
     double nextSynthTime = 0.0;
     double lastValidT0   = 218.1818;

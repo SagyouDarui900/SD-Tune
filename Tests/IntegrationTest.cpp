@@ -30,6 +30,11 @@ void setParam(SDTuneAudioProcessor& proc, const char* id, float plainVal)
     p->setValueNotifyingHost(p->convertTo0to1(plainVal));
 }
 
+// Fix 2026-12-23 (P0-1): SDTuneAudioProcessor inherits AsyncUpdater
+// privately, so the test cannot call handleUpdateNowIfNeeded().
+// The processor exposes applyPendingLatencyModeNow() as a test hook
+// for exactly this (it applies the pending update synchronously).
+
 void test38ParamsAndDefaults()
 {
     SDTuneAudioProcessor proc;
@@ -746,6 +751,10 @@ void testLatencyModes()
         juce::MidiBuffer midi;
         buf.clear();
         proc.processBlock(buf, midi);
+        // Fix 2026-12-23 (P0-1): the mode change is deferred to the
+        // message thread; processBlock only records it. Apply it
+        // synchronously here via the test hook.
+        proc.applyPendingLatencyModeNow();
         CHECK(proc.getLatencySamples() == 384);
         runTone(proc, 440.0, 0.5, &rms, nullptr);
         const auto pkt = proc.getLatestTelemetryPacket();
@@ -894,6 +903,157 @@ void testCalibAndTransSmoothing()
 
     std::cout << "  [OK] calib / t1_trans steps stay within 6x the steady-state sample jump; t1_trans period glides\n";
 }
+
+// Fix 2026-12-23 (P0-1): latency_mode changes are deferred to the
+// message thread. processBlock only records the pending mode; the
+// reported latency stays at the old value until the async update
+// runs. Rapid successive changes collapse to the newest mode
+// (last-write-wins). Pre-fix code applied the new mode inside
+// processBlock, so the first CHECK below fails there.
+//
+// Discrimination note (S-5): the first CHECKs below (latency stays
+// 768 after processBlock) discriminate without any hook:
+// getLatencySamples() / getLatencySamplesReported() /
+// getLatencyMode() all existed in the pre-fix code, and pre-fix
+// processBlock applies the new mode at once, so the latency becomes
+// 384 and the CHECK fails. The remaining CHECKs need the
+// applyPendingLatencyModeNow() test hook (PluginProcessor.h), which
+// does not exist in the pre-fix code; they are only reached on fixed
+// code.
+void testLatencyModeDeferredApply()
+{
+    SDTuneAudioProcessor proc;
+    proc.prepareToPlay(48000.0, 256);
+    CHECK(proc.getLatencySamples() == 768);
+    CHECK(proc.getLatencyMode() == 0);
+
+    juce::AudioBuffer<float> buf(2, 256);
+    juce::MidiBuffer midi;
+    buf.clear();
+
+    setParam(proc, "latency_mode", 1.0f);
+    proc.processBlock(buf, midi);
+    CHECK(proc.getLatencySamples() == 768);
+    CHECK(proc.getLatencyMode() == 0);
+    CHECK(proc.getLatencySamplesReported() == 768);
+
+    proc.applyPendingLatencyModeNow();
+    CHECK(proc.getLatencySamples() == 384);
+    CHECK(proc.getLatencyMode() == 1);
+    CHECK(proc.getLatencySamplesReported() == 384);
+
+    // Last-write-wins: 4 ms requested, then back to 16 ms before the
+    // update runs; only the newest mode (16 ms) is applied.
+    setParam(proc, "latency_mode", 2.0f);
+    proc.processBlock(buf, midi);
+    setParam(proc, "latency_mode", 0.0f);
+    proc.processBlock(buf, midi);
+    CHECK(proc.getLatencySamples() == 384);
+    proc.applyPendingLatencyModeNow();
+    CHECK(proc.getLatencySamples() == 768);
+    CHECK(proc.getLatencyMode() == 0);
+
+    // Audio resumes after the deferred switch.
+    setParam(proc, "tune_speed", 100.0f);
+    setParam(proc, "t1_level", 0.0f);
+    setParam(proc, "t2_level", -60.0f);
+    setParam(proc, "byp_level", -60.0f);
+    double phase = 0.0;
+    const double inc = kTwoPi * 440.0 / 48000.0;
+    for (int b = 0; b < 120; ++b)
+    {
+        for (int i = 0; i < 256; ++i)
+        {
+            const float v = static_cast<float>(0.5 * std::sin(phase));
+            buf.setSample(0, i, v);
+            buf.setSample(1, i, v);
+            phase += inc;
+        }
+        proc.processBlock(buf, midi);
+    }
+    const auto pkt = proc.getLatestTelemetryPacket();
+    CHECK(pkt.voiced == 1);
+    CHECK(std::abs(pkt.pitchInMidi - 69.0f) < 0.1f);
+
+    std::cout << "  [OK] latency_mode change is deferred to the async update and collapses to the newest mode\n";
+}
+
+// Fix 2026-12-23 (P1-2): factory presets reset humanize /
+// note_trans to the preset values (0% for all six presets).
+// Pre-fix code left the previous values in place on preset change.
+//
+// Discrimination note (S-5): this test uses only pre-existing APIs
+// (setParam, applyFactoryPresetFromUi, setCurrentProgram), so it runs
+// unmodified on pre-fix code and fails there (humanize stays 80
+// after the preset is applied).
+void testFactoryPresetResetsHumanizeNoteTrans()
+{
+    SDTuneAudioProcessor proc;
+    proc.prepareToPlay(48000.0, 256);
+    setParam(proc, "humanize", 80.0f);
+    setParam(proc, "note_trans", 70.0f);
+    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("humanize")->load() - 80.0f) < 0.01f);
+    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("note_trans")->load() - 70.0f) < 0.01f);
+
+    proc.applyFactoryPresetFromUi(0); // INIT, with gestures
+    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("humanize")->load()) < 0.01f);
+    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("note_trans")->load()) < 0.01f);
+
+    setParam(proc, "humanize", 80.0f);
+    setParam(proc, "note_trans", 70.0f);
+    proc.setCurrentProgram(4); // OCTAVE, host-driven, no gestures
+    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("humanize")->load()) < 0.01f);
+    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("note_trans")->load()) < 0.01f);
+
+    std::cout << "  [OK] factory presets reset humanize / note_trans to 0% (UI and host paths)\n";
+}
+
+// Fix 2026-12-23 (P2-b): the limiter GR is published once per block
+// via getLimiterGrDb() for the UI indicator, and cleared to 0 in
+// the bypass path. This validates the wiring; there is no pre-fix
+// behaviour to discriminate (the getter is new).
+void testLimiterGrPublished()
+{
+    SDTuneAudioProcessor proc;
+    proc.prepareToPlay(48000.0, 256);
+    setParam(proc, "tune_speed", 100.0f);
+    setParam(proc, "t1_level", 0.0f);
+    setParam(proc, "t2_level", -60.0f);
+    setParam(proc, "byp_level", -60.0f);
+    setParam(proc, "master_vol", 12.0f);
+    CHECK(proc.getLimiterGrDb() == 0.0f);
+
+    juce::AudioBuffer<float> buf(2, 256);
+    juce::MidiBuffer midi;
+    double phase = 0.0;
+    const double inc = kTwoPi * 440.0 / 48000.0;
+    for (int b = 0; b < 120; ++b) // 0.64 s, past the 5 ms master smoothing
+    {
+        for (int i = 0; i < 256; ++i)
+        {
+            const float v = static_cast<float>(0.7 * std::sin(phase));
+            buf.setSample(0, i, v);
+            buf.setSample(1, i, v);
+            phase += inc;
+        }
+        proc.processBlock(buf, midi);
+    }
+    // Pre-limiter peak is about 0.7 * 0.707 (tone path) * 10^(12/20)
+    // = 2.0, so the GR settles near 20*log10(2.0) + 0.3 = 6.3 dB
+    // (measured 6.09 dB); 1 dB is far below it.
+    const float gr = proc.getLimiterGrDb();
+    std::cout << "  [MEASURE] limiter GR with 0.7 sine at master +12 dB: " << gr << " dB\n";
+    CHECK(gr > 1.0f);
+    // The hard clamp keeps the output at or below 0 dBFS.
+    CHECK(buf.getMagnitude(0, 0, 256) <= 1.0f + 1e-6f);
+    CHECK(buf.getMagnitude(1, 0, 256) <= 1.0f + 1e-6f);
+
+    buf.clear();
+    proc.processBlockBypassed(buf, midi);
+    CHECK(proc.getLimiterGrDb() == 0.0f);
+
+    std::cout << "  [OK] limiter GR is published per block and cleared in the bypass path\n";
+}
 } // namespace
 
 int main()
@@ -914,6 +1074,9 @@ int main()
     testABSlotPersistence();
     testLatencyModes();
     testCalibAndTransSmoothing();
+    testLatencyModeDeferredApply();
+    testFactoryPresetResetsHumanizeNoteTrans();
+    testLimiterGrPublished();
 
     std::cout << "All IntegrationTest checks PASSED.\n";
     return 0;

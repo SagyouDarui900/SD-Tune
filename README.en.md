@@ -7,7 +7,7 @@ SD-Tune is a 64-bit VST3 plugin that detects the pitch of input audio and correc
 - **Format**: VST3 (64-bit)
 - **Operating system**: Windows 10 / Windows 11 (x64)
 - **Framework**: JUCE 8 (C++20)
-- **Version**: 1.1.0
+- **Version**: 1.1.1
 - **License**: MIT License (plugin source code). Distributing the VST3 binary linked against JUCE 8 is subject to the AGPLv3 conditions (see "License").
 
 ## Features
@@ -20,13 +20,13 @@ SD-Tune is a 64-bit VST3 plugin that detects the pitch of input audio and correc
   - Target pitch follows this priority order: `To MIDI` (monophonic, last-note priority) → `To MIDI + MIDI Chord` → `To Scale` (12-note switches / scale preset) → `Thru`.
   - When unvoiced audio continues for `50 ms`, the IIR state and EPOCH tracking are reset together.
   - Vibrato separation with a `6.0 Hz` first-order low-pass filter (`Nuance`), IIR portamento (`Tune Speed`, `0–150 ms`), and overall correction amount (`Amount`).
-  - `Humanize` gradually relaxes the correction back toward the raw input pitch while the same target note is sustained (time constant `0.5 s`). `Note Transition` glides the target pitch over `0–200 ms` when the note changes. At `0 %` both behave as before the change (they are available through host automation; there are no knobs for them on the panel).
+  - `Humanize` gradually relaxes the correction back toward the raw input pitch while the same target note is sustained (time constant `0.5 s`). `Note Transition` glides the target pitch over `0–200 ms` when the note changes. At `0 %` both behave as before the change (available from the HUMANIZE / NOTE TRANS knobs in the lower control deck and through host automation).
   - There are `23` scale presets (14 scales including the church modes, Blues, and Harmonic Major, 7 chords, and 2 utilities). While `LOCK` is on (default), applying a factory preset keeps the current key/scale (the 12-note switches). While it is off, the preset overwrites the mask with chromatic.
 - **Dual peak-sync TD-PSOLA engine**
   - EPOCH tracking runs at the native rate before decimation, which limits time-quantization jitter at high sample rates.
   - Tone 1 and Tone 2 share the corrected pitch trajectory, each with independent Transpose, Fine, Formant Shift, Formant Preserve (`Presv`), Level, and equal-power Pan (4-point cubic Catmull-Rom interpolation and normalized OLA).
 - **Latency compensation (PDC) and output protection**
-  - By default, `16.0 ms` lookahead PDC (`706 / 768 / 1411 / 1536 / 3072` samples) is reported to the host, keeping Tone 1, Tone 2, and Bypass in phase and time sync. The `LAT` button in the sidebar switches to the `8.0 ms` / `4.0 ms` low-latency modes. Switching re-initialises the DSP and the host re-compensates to the new delay. In low-latency modes the YIN analysis window and the EPOCH search range narrow, so sound quality may degrade on low notes (below about `255 Hz`), especially at `4.0 ms`.
+  - By default, `16.0 ms` lookahead PDC (`706 / 768 / 1411 / 1536 / 3072` samples) is reported to the host, keeping Tone 1, Tone 2, and Bypass in phase and time sync. The `LAT` button in the second header row switches to the `8.0 ms` / `4.0 ms` low-latency modes. Switching re-initialises the DSP and the host re-compensates to the new delay. In low-latency modes the PSOLA safe-read width and the EPOCH search range narrow, so sound quality may degrade on low notes (below about `255 Hz`), especially at `4.0 ms`. The YIN analysis window length does not change with the latency mode. In the `4.0 ms` mode (192 samples of delay at 48 kHz), one side of the safe-read width is `192 - 4 = 188` samples, and below `48000 / 188 ≈ 255.3 Hz` the EPOCH search window collapses to a single point (`maxWindowSpan = latencySamples - 4 - T0` is clamped to 0), degrading PSOLA synthesis for low notes.
   - During host bypass, `processBlockBypassed()` delays the input by the current delay amount and outputs it, so the delay amount is kept. Pitch detection, PSOLA, and the limiter do not run during bypass.
   - `Calib` is smoothed over `5.0 ms` and Tone 1 / Tone 2 `Trans` over `3.0 ms`, so abrupt automation or preset changes are less likely to click. While smoothing, the pitch glides from the old value to the new one over a few milliseconds (a short ramp, not a true crossfade).
   - Zero-latency two-stage safety limiter at the output (`-0.3 dBFS` soft-knee IIR and `0.0 dBFS` hard clamp).
@@ -60,6 +60,11 @@ SD-Tune is a 64-bit VST3 plugin that detects the pitch of input audio and correc
 | Drag / mouse wheel | Change a parameter value |
 | Double-click | Return a parameter to its initial value |
 | `Alt` + click / `Shift` + double-click | Enter a value from the keyboard |
+| `Shift` + drag | Fine knob adjustment (`1800 px` for the full range) |
+| `Ctrl` + click | Return a parameter to its initial value |
+| Scope drag | Enter review mode and scroll the history. Dragging right moves toward older data, dragging left toward newer data |
+| Scope double-click | Exit review mode and return to the live view |
+| Click the `REVIEW` badge at the top-right of the scope | Exit review mode and return to the live view |
 | Header `A` / `B` button (click) | Switch A/B slots |
 | Header `A` / `B` button (right-click) | Copy the current slot to the other slot |
 | Drag the lower-right corner of the window | Resize while keeping the `16:10` aspect ratio |
@@ -93,6 +98,10 @@ All parameters support DAW automation and project save.
 | `t2_fine` | Tone 2 Fine | `-100.0 to +100.0 cent` | `0.0 cent` | Tone 2 fine adjustment in cents |
 | `t2_shift` | Tone 2 Shift | `-12.0 to +12.0 st` | `0.0 st` | Tone 2 formant shift amount |
 | `t2_presv` | Tone 2 Presv | `Off` / `On` | `On` | Enables Tone 2 formant preserve |
+| `scale_lock` | Scale Lock | `Off` / `On` | `On` | Keeps the current key/scale (the 12-note switches) when a factory preset is applied. While off, the preset overwrites them with chromatic |
+| `humanize` | Humanize | `0.0 to 100.0 %` | `0.0 %` | Gradually relaxes the correction back toward the raw input pitch while the same target note is sustained (time constant `0.5 s`). At `0 %` it behaves as before. Operated from the HUMANIZE knob in the lower control deck |
+| `note_trans` | Note Transition | `0.0 to 100.0 %` | `0.0 %` | Glides the target pitch over `0–200 ms` when the note changes. At `0 %` it behaves as before. Operated from the NOTE TRANS knob in the lower control deck |
+| `latency_mode` | Latency Mode | `16 ms` / `8 ms` / `4 ms` | `16 ms` | Latency mode. Switching re-initialises the DSP and the host re-compensates to the new delay. Also switchable from the `LAT` button in the second header row |
 
 ## Factory Presets
 
@@ -111,7 +120,7 @@ All parameters support DAW automation and project save.
 
 #### Installer (recommended)
 
-1. Download `SD-Tune-v1.1.0-win64-setup.exe` from the Releases page on GitHub and run it.
+1. Download `SD-Tune-v1.1.1-win64-setup.exe` from the Releases page on GitHub and run it.
 2. The installer places `SD-Tune.vst3` in the following directory.
    ```text
    C:\Program Files\Common Files\VST3\SD-Audio\SD-Tune.vst3
@@ -121,7 +130,7 @@ All parameters support DAW automation and project save.
 
 #### ZIP (manual placement)
 
-1. Download `SD-Tune-v1.1.0-win64-vst3.zip` from the Releases page on GitHub.
+1. Download `SD-Tune-v1.1.1-win64-vst3.zip` from the Releases page on GitHub.
 2. Extract the zip and place the `SD-Tune.vst3` folder in the following directory.
    ```text
    C:\Program Files\Common Files\VST3\SD-Tune.vst3
@@ -187,7 +196,8 @@ SD-Tune/
 │   │   └── TargetResolver.h
 │   └── ui/
 │       ├── PitchVisualizer.h
-│       └── RetroLookAndFeel.h
+│       ├── RetroLookAndFeel.h
+│       └── SDCommonUI.h
 ├── Tests/
 │   ├── IntegrationTest.cpp
 │   ├── PitchDetectorTest.cpp

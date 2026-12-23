@@ -429,6 +429,138 @@ void testSharedEpochLongMuteCatchUp()
               << " Hz, v2 f0=" << out.v2FreqMeasure << " Hz\n";
 }
 
+// Fix 2026-12-23 (P0-2 (b)): a short mute must not leave the tail of
+// pre-mute grains in the output ring. Grains written before the mute
+// reach up to about nRef + 2H; the old code cleared only the nRef slot
+// per muted sample, so a mute shorter than 2H left the tail behind and
+// it was read out after unmute. The fix clears [nRef, nRef + 2*hMax]
+// on the first muted sample (weightRing included).
+// The unmute phase runs unvoiced with allowNewGrains=false, so no new
+// grain is written and the readout exposes exactly what the mute left
+// in the ring. Pre-fix code leaves a tail of ~0.73 here (measured
+// in the scratch run); post-fix the readout is exactly 0.
+//
+// Discrimination note (S-5): this test uses only pre-existing DSP
+// APIs, so it runs unmodified on pre-fix code and fails there (max
+// |out| after mute+unmute is about 0.73, not 0.0).
+void testMutedGrainTailCleared()
+{
+    const double sr = 48000.0;
+    const int latency = 768;
+    sdtune::DcBlocker dc;
+    sdtune::PitchDetector pd;
+    sdtune::PsolaVoice voice;
+    dc.prepare(sr);
+    pd.prepare(sr);
+    voice.prepare(sr, latency);
+
+    std::vector<float> inRingL(sdtune::PitchDetector::kInputRingSize, 0.0f);
+    std::vector<float> inRingR(sdtune::PitchDetector::kInputRingSize, 0.0f);
+
+    double phase = 0.0;
+    const double phaseInc = kTwoPi * 220.0 / sr;
+    int unvoicedCnt = 99999;
+    const int resetThresh = static_cast<int>(std::round(sr * 0.050));
+    const float targetMidi = 57.0f; // 220 Hz, no shift
+
+    auto step = [&](int64_t nWrite, bool skip, bool voiced, bool allowGrains, float& oL, float& oR)
+    {
+        float s = static_cast<float>(0.55 * std::sin(phase)
+                                     + 0.25 * std::sin(2.0 * phase)
+                                     + 0.12 * std::sin(3.0 * phase)
+                                     + 0.05 * std::sin(4.0 * phase));
+        float sR = s;
+        dc.processSample(s, sR);
+        const size_t wSlot = static_cast<size_t>(nWrite & sdtune::PitchDetector::kInputRingMask);
+        inRingL[wSlot] = s;
+        inRingR[wSlot] = sR;
+        pd.pushSample(0.5f * (s + sR), nWrite);
+        const auto& pr = pd.getLastResult();
+        if (!pr.voiced) ++unvoicedCnt;
+        else            unvoicedCnt = 0;
+        const bool shouldReset = (unvoicedCnt >= resetThresh);
+        const int64_t nRef = nWrite - static_cast<int64_t>(latency);
+        voice.processSample(nRef, nWrite, pd.getBpfRing(), inRingL, inRingR,
+                            pr.f0Hz, voiced, shouldReset,
+                            targetMidi, 440.0f, 0.0f, true,
+                            skip, allowGrains, oL, oR);
+        phase += phaseInc;
+        if (phase >= kTwoPi) phase -= kTwoPi;
+    };
+
+    // 0.3 s voiced so grains are written ahead of nRef.
+    float oL = 0.0f, oR = 0.0f;
+    int64_t nWrite = 0;
+    for (; nWrite < static_cast<int64_t>(sr * 0.3); ++nWrite)
+        step(nWrite, false, true, true, oL, oR);
+    CHECK(voice.getHasValidEpoch());
+
+    // 10-sample mute: far shorter than 2H (~436 samples), so the old
+    // per-sample slot clear cannot reach the tail.
+    for (int i = 0; i < 10; ++i, ++nWrite)
+        step(nWrite, true, true, false, oL, oR);
+
+    // Unmute, unvoiced, no new grains: read out the next 1700 slots.
+    double maxAbs = 0.0;
+    for (int i = 0; i < 1700; ++i, ++nWrite)
+    {
+        step(nWrite, false, false, false, oL, oR);
+        maxAbs = std::max(maxAbs, static_cast<double>(std::abs(oL)));
+        maxAbs = std::max(maxAbs, static_cast<double>(std::abs(oR)));
+        CHECK(std::isfinite(oL) && std::isfinite(oR));
+    }
+    std::cout << "  [OK] Muted grain tail cleared: max |out| after short mute+unmute = " << maxAbs << "\n";
+    CHECK(maxAbs == 0.0);
+}
+
+// Fix 2026-12-23 (P0-2 (c)): after a long gap with no epoch updates
+// (both voices muted), the tracker must re-seed instead of burning
+// many peak searches in one updateForSample() call catching up. The
+// counter hook counts the catch-up loop iterations of one update:
+// pre-fix it takes 151 iterations after a 2 s stall at 220 Hz /
+// 48 kHz (measured in the scratch run; the 256 cap in the plan is the
+// loop bound, and the first iteration teleports the chain to the ring
+// window edge, so 151 rather than 256 is reached here); post-fix the
+// stale chain is dropped and the re-seed needs only a few iterations
+// (measured 4) to reach nWrite - 4.
+//
+// Discrimination note (S-5): this test needs the
+// getLastCatchUpIterationsForTest() hook (PsolaVoice.h), which does
+// not exist in the pre-fix code, so it cannot run against the
+// unmodified pre-fix tree. To reproduce the scratch check, port only
+// the hook (the catch-up counter and its getter; behaviour-neutral
+// instrumentation, the counter does not feed the processing) to the
+// pre-fix EpochTracker and run the test there: the pre-fix code takes
+// 151 iterations, so CHECK (iters < 32) fails.
+void testStaleEpochChainReseeds()
+{
+    const double sr = 48000.0;
+    const double T0 = sr / 220.0;
+    const int latency = 768;
+    sdtune::EpochTracker tracker;
+
+    // BPF ring filled with a 220 Hz sine by absolute index, so every
+    // window the tracker reads holds a periodic peak pattern.
+    std::vector<float> bpf(sdtune::PitchDetector::kInputRingSize, 0.0f);
+    for (int i = 0; i < sdtune::PitchDetector::kInputRingSize; ++i)
+        bpf[static_cast<size_t>(i)] = std::sin(static_cast<float>(kTwoPi * static_cast<double>(i) / T0));
+
+    // Warm up the chain for 2000 samples.
+    int64_t nWrite = 1768;
+    for (int i = 0; i < 2000; ++i, ++nWrite)
+        tracker.updateForSample(nWrite - latency, nWrite, bpf, T0);
+    CHECK(tracker.hasValidEpoch());
+
+    // 2 s stall with no updates (both voices muted).
+    nWrite += 96000;
+
+    tracker.updateForSample(nWrite - latency, nWrite, bpf, T0);
+    const int iters = tracker.getLastCatchUpIterationsForTest();
+    std::cout << "  [OK] Stale epoch chain re-seed: catch-up iterations after 2 s stall = " << iters << "\n";
+    CHECK(tracker.hasValidEpoch());
+    CHECK(iters < 32);
+}
+
 void testEpochResetContinuity()
 {
     sdtune::PsolaVoice voice;
@@ -602,6 +734,8 @@ int main()
     testSharedEpochBitIdenticalAlwaysActive();
     testSharedEpochUnmuteJoin();
     testSharedEpochLongMuteCatchUp();
+    testMutedGrainTailCleared();
+    testStaleEpochChainReseeds();
     testEpochResetContinuity();
     testExtremeFormantLowPitch48k();
     std::cout << "All PsolaVoiceTest checks PASSED.\n";
