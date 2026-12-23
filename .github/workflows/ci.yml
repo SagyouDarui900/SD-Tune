@@ -197,7 +197,7 @@ jobs:
 
       - name: Build tests (sanitizers)
         run: |
-          cmake --build build-asan --target PitchDetectorTest TargetResolverTest PsolaVoiceTest IntegrationTest --parallel 2
+          cmake --build build-asan --target PitchDetectorTest TargetResolverTest PsolaVoiceTest IntegrationTest StrictParseTest --parallel 2
 
       - name: Run tests (sanitizers)
         env:
