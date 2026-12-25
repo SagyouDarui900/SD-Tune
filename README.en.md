@@ -7,7 +7,7 @@ SD-Tune is a 64-bit VST3 plugin that detects the pitch of input audio and correc
 - **Format**: VST3 (64-bit)
 - **Operating system**: Windows 10 / Windows 11 (x64)
 - **Framework**: JUCE 8 (C++20)
-- **Version**: 1.1.1
+- **Version**: 1.1.2
 - **License**: MIT License (plugin source code). Distributing the VST3 binary linked against JUCE 8 is subject to the AGPLv3 conditions (see "License").
 
 ## Features
@@ -120,7 +120,7 @@ All parameters support DAW automation and project save.
 
 #### Installer (recommended)
 
-1. Download `SD-Tune-v1.1.1-win64-setup.exe` from the Releases page on GitHub and run it.
+1. Download `SD-Tune-v1.1.2-win64-setup.exe` from the Releases page on GitHub and run it.
 2. The installer places `SD-Tune.vst3` in the following directory.
    ```text
    C:\Program Files\Common Files\VST3\SD-Audio\SD-Tune.vst3
@@ -130,7 +130,7 @@ All parameters support DAW automation and project save.
 
 #### ZIP (manual placement)
 
-1. Download `SD-Tune-v1.1.1-win64-vst3.zip` from the Releases page on GitHub.
+1. Download `SD-Tune-v1.1.2-win64-vst3.zip` from the Releases page on GitHub.
 2. Extract the zip and place the `SD-Tune.vst3` folder in the following directory.
    ```text
    C:\Program Files\Common Files\VST3\SD-Tune.vst3
@@ -167,6 +167,7 @@ ctest --test-dir build -C Release --output-on-failure
 - `PitchDetectorTest`: Unit tests for YIN pitch detection and the voiced gate
 - `PsolaVoiceTest`: Tests for TD-PSOLA voice pitch and formant conversion
 - `TargetResolverTest`: Tests for the target pitch priority chain
+- `StrictParseTest`: Unit tests for strict locale-independent numeric parsing
 - `IntegrationTest`: End-to-end integration tests for the whole processor
 
 ### CI
@@ -186,6 +187,7 @@ SD-Tune/
 ├── Source/
 │   ├── PluginEditor.*       # GUI editor
 │   ├── PluginProcessor.*    # Audio processor, APVTS, FIFO
+│   ├── StrictParse.h        # Strict locale-independent numeric parsing
 │   ├── dsp/
 │   │   ├── DcBlocker.h
 │   │   ├── FactoryPresets.h
@@ -202,6 +204,7 @@ SD-Tune/
 │   ├── IntegrationTest.cpp
 │   ├── PitchDetectorTest.cpp
 │   ├── PsolaVoiceTest.cpp
+│   ├── StrictParseTest.cpp
 │   └── TargetResolverTest.cpp
 ├── .github/
 │   └── workflows/

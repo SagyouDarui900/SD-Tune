@@ -104,25 +104,25 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $notes = @"
+          $notes = @'
           SD-Tune ${{ github.ref_name }} — YIN + PSOLA pitch correction & dual harmony VST3.
 
           Windows 64-bit VST3. Unzip and copy SD-Tune.vst3 to your VST3 folder, then rescan in your DAW.
 
-          Changes in v1.1.1 (fixes for the 2026-12-23 code review, 33 items):
-          - Latency-mode switching is now deferred to the message thread: `getLatencySamples()` no longer changes inside `processBlock`; the pending mode is applied with `suspendProcessing` around `prepareToPlay`. Rapid switches apply only the latest mode.
-          - Applying a factory preset now resets Humanize and Note Transition to 0%.
-          - CalibControl double-click assignment is reversed: plain double-click resets to 440.0 Hz, Shift+double-click opens text input.
-          - Scope scroll direction is reversed (drag right for older data, 1 px = 1 px) and the scope no longer auto-enters REVIEW while the host is playing.
-          - UI redesign: left sidebar removed, two-row header, wider scope (688 px to 852 px), 240 px x 4-column decks, Humanize / Note Transition knobs on screen, rebuilt 1. SCALE & TUNE TO panel with integrated keyboard.
-          - Knob numeric input now uses a strict parser: invalid input keeps the current value.
-          - The `hpf50` filter is now double precision; Note Transition glide coefficient is cached and Humanize uses a recurrence instead of per-sample exp.
-          - Limiter gain reduction is now shown by a LIM indicator in the header.
-          - SDCommonUI.h synced with the master copy (bipolar center marker overflow and `kKnobLitThreshold` unit mix-up fixed).
+          Changes in v1.1.2 (deep code review fixes & optimizations):
+          - Replaced `std::strtod` with locale-independent `std::from_chars` in `StrictParse.h` (handling optional leading `+` while keeping strict validation).
+          - Hardened state restoration: `sanitizeSlotStateTree()` strips nested `ABSlotOther` / `schemaVersion` / `abActiveSlot`, removes duplicate `PARAM` nodes, parses string values strictly, and clamps/snaps to range; `setStateInformation()` strips all `ABSlotOther` nodes using a `while` loop.
+          - Added 5 ms `SmoothedValue` ramps for `humanize` and `note_trans`.
+          - Preserved held MIDI notes/chord mask across `latency_mode` re-initialization in `handleAsyncUpdate()`.
+          - Preserved live `latency_mode` in `toggleAB()` so A/B switching never causes latency re-init or PDC shifts.
+          - Added `targetResolver.reset()` in `processBlockBypassed()` and batched gesture notifications in `applyFactoryPreset()` / `applyScalePresetTransaction()`.
+          - Eliminated redundant ~1.87 MB double zero-clear inside `prepareToPlay()`.
+          - Guarded `TargetResolver` Humanize hold-timer reset against `Thru` mode pitch changes.
+          - Added `PitchDetector` octave hysteresis helper, `PitchVisualizer` early-return & `safeTileH` guard, and editor `presetToggleDirty` / `setBypassState` / `abBtn` sync fixes.
 
           Notes:
           - The scope scroll direction changed; check the direction on a real device.
           - The manufacturer code is `SgDr` (unchanged from v1.1.0); existing projects may need to rescan the plugin.
-          "@
+          '@
           $notes | Out-File -Encoding utf8 release-notes.md
           gh release create "${{ github.ref_name }}" --title "SD-Tune ${{ github.ref_name }}" --notes-file release-notes.md "SD-Tune-${{ github.ref_name }}-win64-vst3.zip" "SD-Tune-${{ github.ref_name }}-win64-setup.exe"

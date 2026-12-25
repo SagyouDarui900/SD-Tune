@@ -64,6 +64,8 @@ public:
 
     void setScaleMask(const std::array<bool, 12>& mask) noexcept
     {
+        if (scaleMask == mask)
+            return;
         scaleMask = mask;
         repaint();
     }
@@ -343,15 +345,16 @@ public:
         //    The tile covers midi [12k, 12k+12); its top edge is midi 12k+12.
         //    The cached images are rendered at physical pixels, so they are drawn
         //    into their logical rectangles (drawImage) instead of 1:1 (drawImageAt).
+        const int safeTileH = std::max(1, tileHeightPx);
         const int octaveBase = 12 * static_cast<int>(std::floor(minMidi / 12.0f));
         const float tileTopY = midiToYPos(static_cast<float>(octaveBase + 12));
         int yStart = juce::roundToInt(tileTopY);
         while (yStart > 0)
-            yStart -= tileHeightPx;
-        for (int y = yStart; y < static_cast<int>(heightF); y += tileHeightPx)
+            yStart -= safeTileH;
+        for (int y = yStart; y < static_cast<int>(heightF); y += safeTileH)
             g.drawImage(laneTile, juce::Rectangle<float>(0.0f, static_cast<float>(y),
                                                           static_cast<float>(cacheTileW),
-                                                          static_cast<float>(tileHeightPx)));
+                                                          static_cast<float>(safeTileH)));
 
         // 2. Static detune meter background
         g.drawImage(detuneImage, juce::Rectangle<float>(detuneX, 0.0f,

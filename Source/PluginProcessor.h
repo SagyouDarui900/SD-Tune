@@ -170,7 +170,7 @@ public:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
 private:
-    void resetAllDsp() noexcept;
+    void resetAllDsp(bool resetModules = true) noexcept;
     void applyFactoryPreset(int index, bool withGestures);
     // Applies a pending latency_mode change on the message thread
     // (AsyncUpdater): suspends processing and re-runs prepareToPlay().
@@ -246,6 +246,8 @@ private:
     juce::SmoothedValue<float> nuanceSmooth;
     juce::SmoothedValue<float> amountSmooth;
     juce::SmoothedValue<float> calibSmooth;
+    juce::SmoothedValue<float> humanizeSmooth;
+    juce::SmoothedValue<float> noteTransSmooth;
     juce::SmoothedValue<float> t1TransSmooth;
     juce::SmoothedValue<float> t2TransSmooth;
     juce::SmoothedValue<float> masterGainSmooth;

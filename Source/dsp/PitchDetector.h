@@ -486,41 +486,28 @@ private:
         // 4. Continuity hysteresis against +/- 1 octave jumps (+/- 12 st +/- 80 cent)
         if (prevFrameVoiced && prevF0Hz > 0.0f && fCand > 0.0f)
         {
+            auto tryOctaveCandidate = [&](float lagScale) noexcept
+            {
+                const int targetTau = static_cast<int>(std::round(lagScale * tauHat));
+                if (targetTau < minLag || targetTau >= maxLag)
+                    return;
+                const int radius = std::max(4, static_cast<int>(std::round(targetTau * 0.08)));
+                const int altTau = findLocalMinimumNear(targetTau, radius);
+                const float altCmndf = yinCmndf[static_cast<size_t>(altTau)];
+                if (altCmndf < kOctaveHystCmndfMax)
+                {
+                    tau0 = altTau;
+                    tauHat = parabolicRefine(altTau);
+                    cmndfVal = altCmndf;
+                    fCand = static_cast<float>(effectiveSampleRate / static_cast<double>(std::max(1.0f, tauHat)));
+                }
+            };
+
             const float centDiff = 1200.0f * std::log2(fCand / prevF0Hz);
             if (std::abs(centDiff - 1200.0f) <= 80.0f)
-            {
-                const int targetTau = static_cast<int>(std::round(2.0f * tauHat));
-                if (targetTau >= minLag && targetTau < maxLag)
-                {
-                    const int radius = std::max(4, static_cast<int>(std::round(targetTau * 0.08)));
-                    const int altTau = findLocalMinimumNear(targetTau, radius);
-                    const float altCmndf = yinCmndf[static_cast<size_t>(altTau)];
-                    if (altCmndf < kOctaveHystCmndfMax)
-                    {
-                        tau0 = altTau;
-                        tauHat = parabolicRefine(altTau);
-                        cmndfVal = altCmndf;
-                        fCand = static_cast<float>(effectiveSampleRate / static_cast<double>(std::max(1.0f, tauHat)));
-                    }
-                }
-            }
+                tryOctaveCandidate(2.0f);
             else if (std::abs(centDiff + 1200.0f) <= 80.0f)
-            {
-                const int targetTau = static_cast<int>(std::round(0.5f * tauHat));
-                if (targetTau >= minLag && targetTau < maxLag)
-                {
-                    const int radius = std::max(4, static_cast<int>(std::round(targetTau * 0.08)));
-                    const int altTau = findLocalMinimumNear(targetTau, radius);
-                    const float altCmndf = yinCmndf[static_cast<size_t>(altTau)];
-                    if (altCmndf < kOctaveHystCmndfMax)
-                    {
-                        tau0 = altTau;
-                        tauHat = parabolicRefine(altTau);
-                        cmndfVal = altCmndf;
-                        fCand = static_cast<float>(effectiveSampleRate / static_cast<double>(std::max(1.0f, tauHat)));
-                    }
-                }
-            }
+                tryOctaveCandidate(0.5f);
         }
 
         // 5. Final 3-metric Voicing & Sibilance Gate

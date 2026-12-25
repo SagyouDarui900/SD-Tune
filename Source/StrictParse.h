@@ -22,8 +22,8 @@
 //    per-parameter wrappers the editor used to build inline. An
 //    invalid entry returns the current value instead of 0.0.
 
+#include <charconv>
 #include <cmath>
-#include <cstdlib>
 #include <optional>
 #include <string>
 
@@ -114,9 +114,13 @@ inline std::optional<double> tryParseDouble(const std::string& text)
     if (s.empty())
         return std::nullopt;
     const char* begin = s.c_str();
-    char* end = nullptr;
-    const double v = std::strtod(begin, &end);
-    if (end == begin || *end != '\0' || ! isStrictDecimalSpan(begin, end) || ! std::isfinite(v))
+    const char* strEnd = begin + s.size();
+    if (! isStrictDecimalSpan(begin, strEnd))
+        return std::nullopt;
+    const char* parseBegin = (*begin == '+') ? (begin + 1) : begin;
+    double v = 0.0;
+    const auto res = std::from_chars(parseBegin, strEnd, v);
+    if (res.ec != std::errc{} || res.ptr != strEnd || ! std::isfinite(v))
         return std::nullopt;
     return v;
 }
@@ -127,11 +131,13 @@ inline std::optional<double> tryParseDoubleWithSuffix(const std::string& text, c
     if (s.empty())
         return std::nullopt;
     const char* begin = s.c_str();
-    char* end = nullptr;
-    const double v = std::strtod(begin, &end);
-    if (end == begin || ! isStrictDecimalSpan(begin, end) || ! std::isfinite(v))
+    const char* strEnd = begin + s.size();
+    const char* parseBegin = (*begin == '+') ? (begin + 1) : begin;
+    double v = 0.0;
+    const auto res = std::from_chars(parseBegin, strEnd, v);
+    if (res.ec != std::errc{} || res.ptr == parseBegin || ! isStrictDecimalSpan(begin, res.ptr) || ! std::isfinite(v))
         return std::nullopt;
-    const std::string rest = detail::trimAscii(std::string(end));
+    const std::string rest = detail::trimAscii(std::string(res.ptr, strEnd));
     if (rest.empty())
         return v;
     if (! suffix.empty() && detail::equalsIgnoreCaseAscii(rest, suffix))

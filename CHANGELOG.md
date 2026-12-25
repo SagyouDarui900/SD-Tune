@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.1.2 (2026-12-25)
+
+深掘りコードレビューに基づく修正と最適化。
+
+- `StrictParse.h` の `std::strtod` をロケール非依存の `std::from_chars`（`<charconv>`）へ置換（先頭の単一 `'+'` にも対応し、厳密検証を維持）。
+- `sanitizeSlotStateTree()` でネストした `ABSlotOther` / `schemaVersion` / `abActiveSlot` の除去、重複 `PARAM` の削除、`sdtune::tryParseDouble` による厳密パースと範囲クランプ／スナップを追加。`setStateInformation()` の `ABSlotOther` 除去を `while` ループに変更。
+- `humanize` / `note_trans` に 5 ms の `SmoothedValue` を追加し、`processBlock()` でサンプル単位の平滑化へ移行（古いコメントも更新）。
+- `handleAsyncUpdate()` での `latency_mode` 切替時に保持中の MIDI ノート・コード状態を退避／復元するよう修正。
+- `toggleAB()` でライブの `latency_mode` を保持して A/B 切替時の不要な再初期化・PDC 変動を防止。
+- `processBlockBypassed()` に `targetResolver.reset()` を追加。
+- `applyFactoryPreset()` と `applyScalePresetTransaction()` のホスト向けジェスチャ通知をまとめて囲むよう整理。
+- `PitchDetector.h` のオクターブ連続性ヒステリシス重複処理をローカルラムダ `tryOctaveCandidate` へ共通化。
+- `PitchVisualizer.h` の `setScaleMask()` に変更なしの早期リターン、`paint()` に `safeTileH = std::max(1, tileHeightPx)` ガードを追加。
+- `PluginEditor.cpp` にプリセット適用時の `presetToggleDirty` クリア、`setBypassState` の変更なし早期リターン、`timerCallback()` での `abBtn` 表示同期を追加。
+- `prepareToPlay()` 後の二重ゼロクリア（約 1.87 MB）を `resetAllDsp(false)` により解消。
+- `TargetResolver.h` で `Thru` モード中にピッチ移動で Humanize ホールドタイマーが不要にリセットされないよう修正。
+- `README.md` / `README.en.md` に `StrictParse.h` / `StrictParseTest.cpp` の記述を追加。
+
 ## v1.1.1 (2026-12-24)
 
 2026-12-23 の総合コードレビュー（33 件）に対する修正。未リリース。

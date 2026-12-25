@@ -173,6 +173,7 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
             // re-derive the header name from the actual mask either way.
             refreshScaleNameFromMask();
             lastScaleMaskCache = readScaleMask();
+            presetToggleDirty.store(false, std::memory_order_release);
             isApplyingPreset.store(false, std::memory_order_release);
         };
         addAndMakeVisible(btn);
@@ -769,6 +770,9 @@ void SDTuneAudioProcessorEditor::updateVisualStates()
     const auto& pal = lookAndFeel.getCurrentPalette();
     auto setBypassState = [&pal](LabeledKnob& k, bool bypassed)
     {
+        const bool prev = static_cast<bool>(k.slider.getProperties().getWithDefault("moduleBypassed", false));
+        if (prev == bypassed)
+            return;
         k.slider.getProperties().set("moduleBypassed", bypassed);
         k.label.setColour(juce::Label::textColourId, bypassed ? pal.textDisabled : pal.textMain);
         k.slider.setColour(juce::Slider::textBoxTextColourId, bypassed ? pal.textDisabled : pal.textMain);
@@ -885,6 +889,15 @@ void SDTuneAudioProcessorEditor::timerCallback()
 
     // Limiter indicator (P2-b): runs on every tick, silent or not.
     updateLimiterIndicator();
+
+    // Keep A/B indicator synced even if setStateInformation changed
+    // slotBActive with identical parameter values.
+    const bool isSlotB = audioProcessor.isSlotBActive();
+    if (abBtn.getToggleState() != isSlotB)
+    {
+        abBtn.setButtonText(isSlotB ? "B" : "A");
+        abBtn.setToggleState(isSlotB, juce::dontSendNotification);
+    }
 
     if (paramsDirty.exchange(false, std::memory_order_acq_rel))
     {

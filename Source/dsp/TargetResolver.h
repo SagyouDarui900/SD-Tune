@@ -220,7 +220,7 @@ public:
             humanizeExpState = 1.0;
             prevMTargetForHold = mTarget;
         }
-        else if (std::abs(mTarget - prevMTargetForHold) >= 0.5f)
+        else if (activeMode != 0 && std::abs(mTarget - prevMTargetForHold) >= 0.5f)
         {
             // The snapped target moved to another note: restart the
             // Humanize hold timer. The glide keeps its state so the
