@@ -182,6 +182,12 @@ private:
     // on/off state cannot desynchronize from the host.
     void consumeMidiMessages(juce::MidiBuffer& midiMessages) noexcept;
     void rebuildChordMask() noexcept;
+    // Fix 2026-12-30 (3-1): releases one note exactly as a Note Off
+    // does (clears activeNotes, removes it from noteHistory, rebuilds
+    // the chord mask unless rebuildMask is false). Used by
+    // handleMidiMessage() for Note Off and for the notes a
+    // sustain-pedal release flushes (one rebuild for the whole flush).
+    void releaseMidiNote(int note, bool rebuildMask = true) noexcept;
     // Pushes the current parameter values into all smoothed targets.
     // With skipToTarget the smoothers are also fast-forwarded by
     // numSamples (host bypass: the values are not read per sample, and
@@ -319,6 +325,11 @@ private:
     std::array<uint8_t, 128> noteHistory {};
     int                      noteHistoryCount = 0;
     std::array<bool, 12>     midiChordMask {};
+    // Fix 2026-12-30 (3-1): MIDI sustain pedal (CC 64) state. While
+    // sustainPedalDown is true, a Note Off only records the note in
+    // sustainedNotes; the note is released when the pedal is lifted.
+    bool                     sustainPedalDown = false;
+    std::array<bool, 128>    sustainedNotes {};
 
     // SPSC Lock-Free FIFO (decimated to every 4 YIN hops = 8.0 ms)
     sdtune::LockFreeFifo<sdtune::PitchPacket, 1024> pitchFifo;
@@ -348,6 +359,10 @@ private:
     // A/B slot comparison (no host automation notification on swap)
     juce::ValueTree otherSlotState;
     bool slotBActive = false;
+    // Fix 2026-12-30 (3-4): the factory-preset program number of the
+    // other A/B slot, swapped/copied together with its state and
+    // persisted as the "abOtherProgram" state attribute.
+    int otherSlotProgram = 0;
 
     std::atomic<int> currentProgramAtomic { 0 };
 

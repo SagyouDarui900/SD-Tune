@@ -323,6 +323,13 @@ void SDTuneAudioProcessor::resetAllDsp(bool resetModules) noexcept
     noteHistory.fill(0);
     noteHistoryCount = 0;
     midiChordMask.fill(false);
+    // Fix 2026-12-30 (3-1): the sustain state is MIDI state too, so
+    // a DSP reset clears it as well (the instruction only names
+    // handleAsyncUpdate(), but resetAllDsp() clears every other MIDI
+    // field above, and a reset that left a held pedal behind would
+    // keep notes sounding after the reset).
+    sustainPedalDown = false;
+    sustainedNotes.fill(false);
 
     pitchFifo.reset();
 }
@@ -429,11 +436,18 @@ void SDTuneAudioProcessor::handleAsyncUpdate()
     const auto savedNoteHistory = noteHistory;
     const int  savedHistoryCount = noteHistoryCount;
     const auto savedChordMask = midiChordMask;
+    // Fix 2026-12-30 (3-1): the sustain state is preserved too;
+    // prepareToPlay() -> resetAllDsp(false) clears it, so it is
+    // restored here like the other MIDI state.
+    const bool savedSustainPedalDown = sustainPedalDown;
+    const auto savedSustainedNotes = sustainedNotes;
     prepareToPlay(currentSampleRate.load(std::memory_order_relaxed), 0);
     activeNotes = savedActiveNotes;
     noteHistory = savedNoteHistory;
     noteHistoryCount = savedHistoryCount;
     midiChordMask = savedChordMask;
+    sustainPedalDown = savedSustainPedalDown;
+    sustainedNotes = savedSustainedNotes;
     suspendProcessing(false);
 }
 
@@ -470,6 +484,25 @@ void SDTuneAudioProcessor::consumeMidiMessages(juce::MidiBuffer& midiMessages) n
         handleMidiMessage(metadata.getMessage());
 }
 
+void SDTuneAudioProcessor::releaseMidiNote(int note, bool rebuildMask) noexcept
+{
+    const int clampedNote = std::clamp(note, 0, 127);
+    activeNotes[static_cast<size_t>(clampedNote)] = false;
+
+    for (int i = 0; i < noteHistoryCount; ++i)
+    {
+        if (noteHistory[static_cast<size_t>(i)] == static_cast<uint8_t>(clampedNote))
+        {
+            for (int j = i; j < noteHistoryCount - 1; ++j)
+                noteHistory[static_cast<size_t>(j)] = noteHistory[static_cast<size_t>(j + 1)];
+            --noteHistoryCount;
+            break;
+        }
+    }
+    if (rebuildMask)
+        rebuildChordMask();
+}
+
 void SDTuneAudioProcessor::handleMidiMessage(const juce::MidiMessage& msg) noexcept
 {
     if (msg.isAllNotesOff() || msg.isAllSoundOff())
@@ -477,6 +510,34 @@ void SDTuneAudioProcessor::handleMidiMessage(const juce::MidiMessage& msg) noexc
         activeNotes.fill(false);
         noteHistoryCount = 0;
         midiChordMask.fill(false);
+        // Fix 2026-12-30 (3-1): All Notes/Sound Off also lifts the
+        // pedal and forgets the notes it was holding.
+        sustainPedalDown = false;
+        sustainedNotes.fill(false);
+        return;
+    }
+
+    // Fix 2026-12-30 (3-1): sustain pedal (CC 64). The MIDI on/off
+    // boundary is 64, as usual: >= 64 holds, < 64 releases.
+    if (msg.isController() && msg.getControllerNumber() == 64)
+    {
+        if (msg.getControllerValue() >= 64)
+        {
+            sustainPedalDown = true;
+        }
+        else
+        {
+            sustainPedalDown = false;
+            for (int n = 0; n < 128; ++n)
+            {
+                if (sustainedNotes[static_cast<size_t>(n)])
+                {
+                    sustainedNotes[static_cast<size_t>(n)] = false;
+                    releaseMidiNote(n, false);
+                }
+            }
+            rebuildChordMask();
+        }
         return;
     }
 
@@ -484,6 +545,9 @@ void SDTuneAudioProcessor::handleMidiMessage(const juce::MidiMessage& msg) noexc
     {
         const int note = std::clamp(msg.getNoteNumber(), 0, 127);
         activeNotes[static_cast<size_t>(note)] = true;
+        // Fix 2026-12-30 (3-1): re-striking a sustained note makes it
+        // a live note again, so it is no longer pedal-held.
+        sustainedNotes[static_cast<size_t>(note)] = false;
 
         // Remove duplicate occurrence in ring stack
         for (int i = 0; i < noteHistoryCount; ++i)
@@ -511,19 +575,15 @@ void SDTuneAudioProcessor::handleMidiMessage(const juce::MidiMessage& msg) noexc
     else if (msg.isNoteOff())
     {
         const int note = std::clamp(msg.getNoteNumber(), 0, 127);
-        activeNotes[static_cast<size_t>(note)] = false;
-
-        for (int i = 0; i < noteHistoryCount; ++i)
+        // Fix 2026-12-30 (3-1): while the pedal is down the note
+        // stays active and is only recorded as pedal-held; it is
+        // released when the pedal is lifted (see the CC 64 branch).
+        if (sustainPedalDown)
         {
-            if (noteHistory[static_cast<size_t>(i)] == static_cast<uint8_t>(note))
-            {
-                for (int j = i; j < noteHistoryCount - 1; ++j)
-                    noteHistory[static_cast<size_t>(j)] = noteHistory[static_cast<size_t>(j + 1)];
-                --noteHistoryCount;
-                break;
-            }
+            sustainedNotes[static_cast<size_t>(note)] = true;
+            return;
         }
-        rebuildChordMask();
+        releaseMidiNote(note);
     }
 }
 
@@ -603,7 +663,12 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     if (latencyModeParam != nullptr)
     {
         const int newMode = juce::jlimit(0, 2, static_cast<int>(std::lround(latencyModeParam->load())));
-        if (newMode != currentLatencyMode.load(std::memory_order_relaxed))
+        // Fix 2026-12-30 (3-4): do not re-store / re-trigger a mode
+        // that is already pending; the AsyncUpdater coalesces
+        // repeated triggers anyway, but the guard keeps the pending
+        // hand-off to one store per distinct mode.
+        if (newMode != currentLatencyMode.load(std::memory_order_relaxed)
+            && newMode != pendingLatencyMode.load(std::memory_order_relaxed))
         {
             pendingLatencyMode.store(newMode, std::memory_order_relaxed);
             triggerAsyncUpdate();
@@ -935,11 +1000,13 @@ void SDTuneAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer
 
     // Fix 2026-12-23 (P0-1): same deferral as processBlock(): record
     // the pending mode; handleAsyncUpdate() applies it on the message
-    // thread.
+    // thread. Fix 2026-12-30 (3-4): same already-pending guard as
+    // processBlock().
     if (latencyModeParam != nullptr)
     {
         const int newMode = juce::jlimit(0, 2, static_cast<int>(std::lround(latencyModeParam->load())));
-        if (newMode != currentLatencyMode.load(std::memory_order_relaxed))
+        if (newMode != currentLatencyMode.load(std::memory_order_relaxed)
+            && newMode != pendingLatencyMode.load(std::memory_order_relaxed))
         {
             pendingLatencyMode.store(newMode, std::memory_order_relaxed);
             triggerAsyncUpdate();
@@ -1200,6 +1267,10 @@ void SDTuneAudioProcessor::toggleAB()
     if (!otherSlotState.isValid())
     {
         otherSlotState = cur.createCopy();
+        // Fix 2026-12-30 (3-4): the first toggle copies the current
+        // slot into the other slot, so the other slot's program is
+        // the current program.
+        otherSlotProgram = currentProgramAtomic.load(std::memory_order_relaxed);
         slotBActive = true;
         return;
     }
@@ -1219,14 +1290,24 @@ void SDTuneAudioProcessor::toggleAB()
             }
         }
     }
+    // Fix 2026-12-30 (3-4): swap the program numbers together with
+    // the states, so the displayed / remembered preset number follows
+    // the slot that is now active.
+    const int curProgram = currentProgramAtomic.load(std::memory_order_relaxed);
+    const int otherProgram = otherSlotProgram;
     otherSlotState = cur.createCopy();
+    otherSlotProgram = curProgram;
     apvts.replaceState(next);
+    currentProgramAtomic.store(otherProgram, std::memory_order_relaxed);
     slotBActive = !slotBActive;
 }
 
 void SDTuneAudioProcessor::copyCurrentToOtherAB()
 {
     otherSlotState = apvts.copyState().createCopy();
+    // Fix 2026-12-30 (3-4): copying the current slot also copies its
+    // program number to the other slot.
+    otherSlotProgram = currentProgramAtomic.load(std::memory_order_relaxed);
 }
 
 juce::AudioProcessorEditor* SDTuneAudioProcessor::createEditor()
@@ -1252,6 +1333,9 @@ void SDTuneAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
         // the same, and v1 states load with an empty other slot.
         xml->setAttribute("schemaVersion", 2);
         xml->setAttribute("abActiveSlot", slotBActive ? 1 : 0);
+        // Fix 2026-12-30 (3-4): persist the other slot's program
+        // number with the slot itself.
+        xml->setAttribute("abOtherProgram", otherSlotProgram);
         if (otherSlotState.isValid())
         {
             std::unique_ptr<juce::XmlElement> slotXml(otherSlotState.createXml());
@@ -1322,6 +1406,11 @@ void SDTuneAudioProcessor::setStateInformation(const void* data, int sizeInBytes
         // back to slot A.
         otherSlotState = restoredOtherSlot;
         slotBActive = restoredSlotBActive && otherSlotState.isValid();
+        // Fix 2026-12-30 (3-4): states saved before this fix have no
+        // abOtherProgram attribute; they default to the current
+        // program, which keeps old states loading exactly as before.
+        otherSlotProgram = juce::jlimit(0, sdtune::kNumFactoryPresets - 1,
+                                        xmlState->getIntAttribute("abOtherProgram", progIdx));
     }
 }
 

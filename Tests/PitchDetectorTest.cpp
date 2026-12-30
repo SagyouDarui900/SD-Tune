@@ -251,6 +251,192 @@ void checkVoicingGateAndSibilance()
 
     std::cout << "  [OK] 3-metric voicing gate & sibilance hold passed\n";
 }
+// Fix 2026-12-30 (T-4, 2-1): voicing-gate hysteresis, tested
+// through the shared voicingGate() pure function (the same function
+// analyzeFrame() uses). The cmndf sequence 0.28/0.32 straddles the
+// old single threshold 0.30: old code toggles voiced every frame,
+// new code stays voiced throughout once entered (Stay 0.35) and
+// never enters from unvoiced at 0.28 (Enter 0.26).
+//
+// Discrimination note (S-5): the pre-fix code has no voicingGate(),
+// so this test does not compile against the unmodified pre-fix
+// tree. The scratch check ports only the hook to the pre-fix tree
+// with the old single-threshold logic (see FIX-2026-12-30.md):
+// the transition-count CHECK then fails (5 transitions, not 0).
+void checkVoicingHysteresis()
+{
+    using PD = sdtune::PitchDetector;
+    // Enter is stricter than the old 0.30: 0.28 does not enter.
+    CHECK(!PD::voicingGate(false, -40.0f, 0.28f, 0.40f, 0.20f));
+    CHECK(PD::voicingGate(false, -40.0f, 0.25f, 0.40f, 0.20f));
+    // Stay is looser than the old 0.30: 0.32 stays voiced, 0.36 drops.
+    CHECK(PD::voicingGate(true, -40.0f, 0.32f, 0.40f, 0.20f));
+    CHECK(!PD::voicingGate(true, -40.0f, 0.36f, 0.40f, 0.20f));
+    // RMS Stay is -61 dB: -60 dB stays voiced once entered, but does
+    // not enter from unvoiced.
+    CHECK(PD::voicingGate(true, -60.0f, 0.25f, 0.40f, 0.20f));
+    CHECK(!PD::voicingGate(false, -60.0f, 0.25f, 0.40f, 0.20f));
+    // hfRatio Stay 0.60 vs Enter 0.50.
+    CHECK(!PD::voicingGate(false, -40.0f, 0.25f, 0.57f, 0.20f));
+    CHECK(PD::voicingGate(true, -40.0f, 0.25f, 0.57f, 0.20f));
+    // zcr Stay 0.38 vs Enter 0.33.
+    CHECK(!PD::voicingGate(false, -40.0f, 0.25f, 0.40f, 0.36f));
+    CHECK(PD::voicingGate(true, -40.0f, 0.25f, 0.40f, 0.36f));
+
+    // Transition count over the borderline sequence, starting voiced.
+    int transitions = 0;
+    bool prev = true;
+    for (float c : { 0.28f, 0.32f, 0.28f, 0.32f, 0.28f, 0.32f })
+    {
+        const bool v = PD::voicingGate(prev, -40.0f, c, 0.40f, 0.20f);
+        if (v != prev)
+            ++transitions;
+        prev = v;
+    }
+    std::cout << "  [MEASURE] voicing transitions over cmndf 0.28/0.32 x3 (old single threshold: 5): " << transitions << "\n";
+    CHECK(transitions == 0);
+    std::cout << "  [OK] Voicing gate hysteresis: Enter 0.26 / Stay 0.35, no chatter at the boundary\n";
+}
+
+// Fix 2026-12-30 (T-4, M-1): the same hysteresis through the real
+// analyzeFrame() path, not just the voicingGate() pure function.
+// A -40 dBFS 220 Hz sine enters voiced; dropping it to -60 dBFS
+// (inside the Stay band -61..-58 dB) keeps it voiced, while the
+// same -60 dBFS tone fed to a fresh detector never enters. On the
+// pre-fix code the first case fails: the early silence exit
+// (rmsDb < -58 dB) returned unvoiced before the gate, so the Stay
+// RMS was unreachable. The RMS window is centred 768 samples
+// behind the write position and spans +-384 samples, so the quiet
+// section is only counted once 2000 samples of quiet have passed
+// (window fully quiet, YIN window flushed).
+void checkVoicingHysteresisThroughAnalyzeFrame()
+{
+    const double sr = 48000.0;
+    const double phaseInc = kTwoPi * 220.0 / sr;
+
+    // Feeds amp sine for nSamples, counting hops (total and voiced)
+    // once nWrite passes countAfter. With endAmp > 0 the amplitude
+    // ramps geometrically from amp to endAmp across the feed, so the
+    // YIN window never sees an abrupt step (a step breaks the YIN
+    // CMNDF for a whole window and drops voicing before the Stay
+    // band is reached; a real tail decays gradually).
+    auto feedSine = [&](sdtune::PitchDetector& pd, sdtune::DcBlocker& dc,
+                        double amp, int nSamples, int64_t& nWrite, double& phase,
+                        int64_t countAfter, int& totalHops, int& voicedHops,
+                        double endAmp = -1.0)
+    {
+        for (int i = 0; i < nSamples; ++i, ++nWrite)
+        {
+            const double a = (endAmp > 0.0)
+                ? amp * std::pow(endAmp / amp, static_cast<double>(i) / static_cast<double>(nSamples))
+                : amp;
+            float sig = static_cast<float>(a * std::sin(phase));
+            float r = sig;
+            dc.processSample(sig, r);
+            const bool hop = pd.pushSample(sig, nWrite);
+            if (hop && nWrite > countAfter)
+            {
+                ++totalHops;
+                if (pd.getLastResult().voiced)
+                    ++voicedHops;
+            }
+            phase += phaseInc;
+            if (phase >= kTwoPi) phase -= kTwoPi;
+        }
+    };
+
+    // Case 1: loud, then quiet. -40 dBFS sine: rms 0.01, amp 0.01*sqrt(2).
+    // -60 dBFS sine: rms 0.001, amp 0.001*sqrt(2).
+    {
+        sdtune::DcBlocker dc;
+        sdtune::PitchDetector pd;
+        dc.prepare(sr);
+        pd.prepare(sr);
+        int64_t nWrite = 0;
+        double phase = 0.0;
+        int totalLoud = 0, voicedLoud = 0;
+        feedSine(pd, dc, 0.01 * std::sqrt(2.0), static_cast<int>(sr * 0.20),
+                 nWrite, phase, static_cast<int64_t>(sr * 0.10), totalLoud, voicedLoud);
+        CHECK(totalLoud > 10);
+        CHECK(voicedLoud == totalLoud);
+        // Gradual tail decay -40 -> -60 dBFS over 0.15 s, then hold
+        // at -60 dBFS for 0.15 s and count hops once the RMS/YIN
+        // windows are fully quiet (2000 samples into the hold).
+        int totalRamp = 0, voicedRamp = 0;
+        feedSine(pd, dc, 0.01 * std::sqrt(2.0), static_cast<int>(sr * 0.15),
+                 nWrite, phase, INT64_MAX, totalRamp, voicedRamp, 0.001 * std::sqrt(2.0));
+        const int64_t holdStart = nWrite;
+        int totalQuiet = 0, voicedQuiet = 0;
+        feedSine(pd, dc, 0.001 * std::sqrt(2.0), static_cast<int>(sr * 0.15),
+                 nWrite, phase, holdStart + 2000, totalQuiet, voicedQuiet);
+        const auto& lr = pd.getLastResult();
+        std::cout << "  [DIAG] last quiet hop: voiced=" << lr.voiced << " f0=" << lr.f0Hz
+                  << " rmsDb=" << lr.rmsDb << " cmndf=" << lr.cmndf
+                  << " hfRatio=" << lr.hfRatio << " zcr=" << lr.zcr
+                  << " conf=" << lr.confidence << "\n";
+        std::cout << "  [MEASURE] Stay RMS: -60 dBFS after voiced, hops voiced "
+                  << voicedQuiet << "/" << totalQuiet << "\n";
+        CHECK(totalQuiet > 20);
+        CHECK(voicedQuiet == totalQuiet);
+    }
+
+    // Case 2: the same -60 dBFS tone from silence never enters.
+    {
+        sdtune::DcBlocker dc;
+        sdtune::PitchDetector pd;
+        dc.prepare(sr);
+        pd.prepare(sr);
+        int64_t nWrite = 0;
+        double phase = 0.0;
+        int total = 0, voiced = 0;
+        feedSine(pd, dc, 0.001 * std::sqrt(2.0), static_cast<int>(sr * 0.20),
+                 nWrite, phase, static_cast<int64_t>(sr * 0.10), total, voiced);
+        std::cout << "  [MEASURE] Enter RMS: -60 dBFS from unvoiced, hops voiced "
+                  << voiced << "/" << total << "\n";
+        CHECK(total > 10);
+        CHECK(voiced == 0);
+    }
+
+    std::cout << "  [OK] Voicing hysteresis through analyzeFrame(): -60 dBFS stays voiced, never enters\n";
+}
+
+// Fix 2026-12-30 (T-5, 2-2): 3-frame median filter, tested through
+// the medianFilterF0ForTest() hook (the same medianFilterF0()
+// analyzeFrame() uses). The outlier is 660 Hz (+7.0 st from 440 Hz),
+// deliberately outside the section-4 octave-hysteresis range
+// (+12 st +- 80 cent): an 880 Hz outlier would already be corrected
+// by section 4, so it could not isolate the median's effect (see
+// the verification report, 2-2 / T-5).
+//
+// Discrimination note (S-5): the pre-fix code has no
+// medianFilterF0ForTest(), so this test does not compile against
+// the unmodified pre-fix tree. The scratch check ports only the
+// hook to the pre-fix tree as a pass-through (see FIX-2026-12-30.md):
+// the 660 Hz CHECK then fails (output 660 Hz, not 440 Hz).
+void checkThreeFrameMedianFilter()
+{
+    sdtune::PitchDetector pd;
+    pd.prepare(48000.0);
+
+    // Attack: the first two voiced frames pass through unchanged.
+    CHECK(pd.medianFilterF0ForTest(440.0f) == 440.0f);
+    CHECK(pd.medianFilterF0ForTest(440.0f) == 440.0f);
+    // Third frame: median(440, 440, 660) = 440, the spike is removed.
+    CHECK(std::abs(pd.medianFilterF0ForTest(660.0f) - 440.0f) < 0.01f);
+    // Fourth frame: median(440, 660, 440) = 440.
+    CHECK(std::abs(pd.medianFilterF0ForTest(440.0f) - 440.0f) < 0.01f);
+
+    // A real step is delayed by one frame, not removed: after a
+    // reset, median(440, 440, 523.25) = 440, then
+    // median(440, 523.25, 523.25) = 523.25.
+    pd.resetPitchHistory();
+    CHECK(pd.medianFilterF0ForTest(440.0f) == 440.0f);
+    CHECK(pd.medianFilterF0ForTest(440.0f) == 440.0f);
+    CHECK(std::abs(pd.medianFilterF0ForTest(523.25f) - 440.0f) < 0.01f);
+    CHECK(std::abs(pd.medianFilterF0ForTest(523.25f) - 523.25f) < 0.01f);
+
+    std::cout << "  [OK] 3-frame median filter removes a single-frame 660 Hz spike and delays a real step by one frame\n";
+}
 } // namespace
 
 int main()
@@ -277,6 +463,9 @@ int main()
 
     checkOctaveHysteresis();
     checkVoicingGateAndSibilance();
+    checkVoicingHysteresis();
+    checkVoicingHysteresisThroughAnalyzeFrame();
+    checkThreeFrameMedianFilter();
 
     // Audit fix 2026-12-22 (P2): low-latency modes. The YIN accuracy
     // must hold at 8 ms and 4 ms as well; the latency samples must

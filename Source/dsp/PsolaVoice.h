@@ -315,7 +315,7 @@ public:
     {
         outRingL.assign(kOutputRingSize, 0.0f);
         outRingR.assign(kOutputRingSize, 0.0f);
-        weightRing.assign(kOutputRingSize, 0.0f);
+        normWeightRing.assign(kOutputRingSize, 0.0f);
         prepare(48000.0, 768);
     }
 
@@ -347,7 +347,7 @@ public:
     {
         std::fill(outRingL.begin(),   outRingL.end(),   0.0f);
         std::fill(outRingR.begin(),   outRingR.end(),   0.0f);
-        std::fill(weightRing.begin(), weightRing.end(), 0.0f);
+        std::fill(normWeightRing.begin(), normWeightRing.end(), 0.0f);
 
         resetEpochState();
         nextSynthTime = 0.0;
@@ -404,7 +404,7 @@ public:
                 // before the mute. A grain placed at synthCenter < nRef + H
                 // writes up to synthCenter + H, i.e. up to about nRef + 2H
                 // (H <= hMax), so the range is [nRef, nRef + 2 * hMax].
-                // weightRing is cleared too: a surviving weight would be
+                // normWeightRing is cleared too: a surviving weight would be
                 // reused by the normalized-OLA readout on unmute.
                 const int64_t clearEnd = nRef + 2LL * static_cast<int64_t>(hMax);
                 for (int64_t idx = nRef; idx <= clearEnd; ++idx)
@@ -412,13 +412,13 @@ public:
                     const size_t slot = static_cast<size_t>(idx & kOutputRingMask);
                     outRingL[slot]   = 0.0f;
                     outRingR[slot]   = 0.0f;
-                    weightRing[slot] = 0.0f;
+                    normWeightRing[slot] = 0.0f;
                 }
             }
             wasSkipping = true;
             outRingL[outSlot]   = 0.0f;
             outRingR[outSlot]   = 0.0f;
-            weightRing[outSlot] = 0.0f;
+            normWeightRing[outSlot] = 0.0f;
             outL = 0.0f;
             outR = 0.0f;
             return;
@@ -547,10 +547,29 @@ public:
 
         // 2. Normalized OLA readout & ring slot consume-clear
         // Normalize overlaps where weightSum > 1.0, preserve natural Hann taper on downward shifts (weightSum < 1.0)
-        const float wSum = weightRing[outSlot];
+        // Fix 2026-12-30 (M-2): normalize by the untapered Hann sum
+        // (normWeightRing), not by the tapered weight sum. The 1-1
+        // taper deliberately shrinks w near grain edges; dividing the
+        // tapered output by the tapered sum boosts exactly those edge
+        // slots (up to 1/floor) and amplifies the grain-join kink
+        // (measured: taper+floor 0.45f gave maxSecondDiff 0.0949 vs
+        // 0.0063 for the old hard-clamp code). Dividing by the
+        // untapered sum leaves the taper dip un-boosted (a smooth dip
+        // instead of a boosted jump). Away from grain edges
+        // edgeFade == 1, so the two sums agree and nothing changes.
+        const float wSum = normWeightRing[outSlot];
         if (wSum > 1.0e-3f)
         {
-            const float invW = 1.0f / std::max(wSum, 1.0f);
+            // Fix 2026-12-30 (1-2): the former floor of 1.0f left the
+            // valleys between grains un-lifted on downward shifts
+            // (Tout > T0, H ~= T0 < Tout, so the window is short
+            // against the grain spacing and wSum < 1.0 in the valleys),
+            // a periodic dip / slight tremolo and thinning. A soft
+            // floor of 0.45f (midpoint of the 0.35f-0.5f range in the
+            // instruction) lifts the valleys while still bounding the
+            // gain at fade-in/out edges and just after unvoiced
+            // segments, where wSum is near zero.
+            const float invW = 1.0f / std::max(wSum, 0.45f);
             outL = outRingL[outSlot] * invW;
             outR = outRingR[outSlot] * invW;
         }
@@ -562,7 +581,7 @@ public:
 
         outRingL[outSlot]   = 0.0f;
         outRingR[outSlot]   = 0.0f;
-        weightRing[outSlot] = 0.0f;
+        normWeightRing[outSlot] = 0.0f;
     }
 
     bool getHasValidEpoch() const noexcept { return epochJoined && tracker->hasValidEpoch(); }
@@ -683,20 +702,54 @@ private:
         for (int64_t idx = idxStart; idx <= idxEnd; ++idx)
         {
             const double d = static_cast<double>(idx) - synthCenter;
-            const float w = hannWindow(static_cast<float>(d) * invH);
+
+            // Fix 2026-12-30 (1-1, M-2): the former hard clamp of
+            // srcPos to [minSafePos, maxSafePos] repeated one sample
+            // value across the grain edge (a kink / buzz, worst at low
+            // f0 with a large formant shift, e.g. 4 ms mode below
+            // ~255 Hz). Use the raw position instead: samples outside
+            // the safe range contribute nothing, and samples
+            // approaching the edge fade smoothly to zero over a margin
+            // before it, so no repeated edge sample remains. The margin
+            // scales with H * alphaFmt (the grain's read span) and is
+            // clamped to [4, 48] samples: the instruction's example
+            // upper bound of 24 left a measurable kink (maxSecondDiff
+            // 0.0127 with the untapered normalisation below), and 48
+            // brings it to 0.0038, below the old code's 0.0063 (see
+            // FIX-2026-12-30.md). The tapered w goes to the output
+            // buffers only; the untapered Hann weight goes
+            // to normWeightRing, which the readout below uses as the
+            // OLA denominator (M-2). (The former tapered weightRing was
+            // removed 2026-12-30 (S-2): after the M-2 denominator
+            // separation it was written and cleared but never read.) The taper can change the output
+            // whenever rawSrcPos reaches the edge, including 16 ms
+            // mode at low f0 with a large formant shift (e.g. 65 Hz,
+            // alphaFmt 2.0); it is only in the usual band that the
+            // output is unchanged.
+            const double rawSrcPos = static_cast<double>(epochPk) + d * alphaFmt;
+            if (rawSrcPos <= minSafePos || rawSrcPos >= maxSafePos)
+                continue;
+
+            const double distToEdge = std::min(rawSrcPos - minSafePos, maxSafePos - rawSrcPos);
+            const double margin = std::clamp(static_cast<double>(H) * alphaFmt * 0.15, 4.0, 48.0);
+            float edgeFade = 1.0f;
+            if (distToEdge < margin)
+            {
+                const float u = static_cast<float>(distToEdge / margin);
+                edgeFade = 0.5f * (1.0f - std::cos(3.14159265f * u)); // 0 -> 1 smooth taper
+            }
+            const float hann = hannWindow(static_cast<float>(d) * invH);
+            const float w = hann * edgeFade;
             if (w <= 0.0f)
                 continue;
 
-            const double srcPos = std::clamp(static_cast<double>(epochPk) + d * alphaFmt,
-                                             minSafePos, maxSafePos);
-
             float sL = 0.0f, sR = 0.0f;
-            readCatmullRomStereo(inRingL, inRingR, srcPos, sL, sR);
+            readCatmullRomStereo(inRingL, inRingR, rawSrcPos, sL, sR);
 
             const size_t slot = static_cast<size_t>(idx & kOutputRingMask);
             outRingL[slot]   += w * sL;
             outRingR[slot]   += w * sR;
-            weightRing[slot] += w;
+            normWeightRing[slot] += hann;
         }
     }
 
@@ -707,7 +760,9 @@ private:
 
     std::vector<float> outRingL;
     std::vector<float> outRingR;
-    std::vector<float> weightRing;
+    // Untapered Hann weight sum per slot, used only as the OLA
+    // normalization denominator (see the readout above).
+    std::vector<float> normWeightRing;
 
     EpochTracker  internalTracker;
     EpochTracker* tracker = &internalTracker;

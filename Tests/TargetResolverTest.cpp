@@ -331,9 +331,60 @@ void testHumanizeRecurrenceMatchesDirectExp()
               << maxB << " (lift from 0% at 0.5 s, " << exactB << "/1200000 exact float matches)\n";
 }
 
+// Fix 2026-12-30 (T-3, 1-3): discriminating vibrato-separation
+// test. The instruction's ratio check (Nuance 100% <= 35% of
+// Nuance 0%) is NOT used here: it already passes on the pre-fix
+// code (testVoicedOnsetSnapAndVibrato: 100% swing < 0.01), so it
+// cannot tell the 1-3 change apart. Instead this test checks the
+// Nuance 0% absolute swing at 5.5 Hz / +-50 cent / 440 Hz. With the
+// old 6.0 Hz 1st-order LPF, |1 - H(jw)| at 5.5 Hz is ~0.68, so the
+// swing is ~0.34 st; with the new 3.5 Hz 2-stage cascade it is
+// ~1.15, so the swing is ~0.57 st. The 0.45 st threshold sits
+// between the two measured values (see the discrimination note in
+// FIX-2026-12-30.md). Nuance 100% is still checked as a guard
+// (swing < 0.01, as in testVoicedOnsetSnapAndVibrato).
+void testVibratoSeparationDiscriminatesCascade()
+{
+    const auto cMajMask = sdtune::buildScaleMask(2, 0);
+    const auto emptyMask = sdtune::buildScaleMask(1, 0);
+
+    double maxSwingNuance0 = 0.0;
+    double maxSwingNuance100 = 0.0;
+
+    sdtune::TargetResolver tr;
+    tr.prepare(48000.0);
+    for (int n = 0; n < 48000 / 2; ++n)
+    {
+        const float midi = 69.0f + 0.5f * std::sin(2.0f * 3.14159265f * 5.5f * static_cast<float>(n) / 48000.0f);
+        const float hz = 440.0f * std::pow(2.0f, (midi - 69.0f) / 12.0f);
+        const auto res = tr.processSample(hz, true, (n == 0), 440.0f, true, false, false, cMajMask, emptyMask, false, 60, 85.0f, 0.0f, 100.0f, 0.0f, 0.0f);
+        if (n > 12000)
+            maxSwingNuance0 = std::max(maxSwingNuance0, static_cast<double>(std::abs(res.mCorrected - 69.0f)));
+    }
+
+    tr.prepare(48000.0);
+    for (int n = 0; n < 48000 / 2; ++n)
+    {
+        const float midi = 69.0f + 0.5f * std::sin(2.0f * 3.14159265f * 5.5f * static_cast<float>(n) / 48000.0f);
+        const float hz = 440.0f * std::pow(2.0f, (midi - 69.0f) / 12.0f);
+        const auto res = tr.processSample(hz, true, (n == 0), 440.0f, true, false, false, cMajMask, emptyMask, false, 60, 85.0f, 100.0f, 100.0f, 0.0f, 0.0f);
+        if (n > 12000)
+            maxSwingNuance100 = std::max(maxSwingNuance100, static_cast<double>(std::abs(res.mCorrected - 69.0f)));
+    }
+
+    std::cout << "  [MEASURE] 5.5 Hz vibrato swing: Nuance 0%=" << maxSwingNuance0
+              << " st, Nuance 100%=" << maxSwingNuance100 << " st\n";
+    CHECK(maxSwingNuance0 > 0.45);
+    CHECK(maxSwingNuance100 < 0.01);
+    std::cout << "  [OK] Vibrato separation at 5.5 Hz discriminates the 2-stage cascade (Nuance 0% swing=" << maxSwingNuance0 << " st)\n";
+}
+
 // Fix 2026-12-23 (P1-2): every factory preset carries humanize /
-// note_trans (0% on all six, the pre-fix behaviour), so applying a
-// preset resets both instead of leaving the previous values in place.
+// note_trans, so applying a preset resets both instead of leaving
+// the previous values in place. Fix 2026-12-30 (3-2): the values
+// are no longer 0% on all six: NATURAL VOCAL is 20%/15% and
+// OCTAVE DOUBLE / 3RD HARMONY are 10%/10%; INIT, KEROVEE HARD and
+// FORMANT SHIFT stay 0%/0%.
 //
 // Discrimination note (S-5): this test needs the FactoryPreset
 // humanize / noteTrans members (FactoryPresets.h), which do not exist
@@ -346,12 +397,14 @@ void testHumanizeRecurrenceMatchesDirectExp()
 void testFactoryPresetHumanizeDefaults()
 {
     CHECK(sdtune::kNumFactoryPresets == 6);
+    const float expectedHumanize[6] = { 0.0f, 0.0f, 20.0f, 10.0f, 10.0f, 0.0f };
+    const float expectedNoteTrans[6] = { 0.0f, 0.0f, 15.0f, 10.0f, 10.0f, 0.0f };
     for (int i = 0; i < sdtune::kNumFactoryPresets; ++i)
     {
-        CHECK(sdtune::kFactoryPresets[i].humanize == 0.0f);
-        CHECK(sdtune::kFactoryPresets[i].noteTrans == 0.0f);
+        CHECK(sdtune::kFactoryPresets[i].humanize == expectedHumanize[i]);
+        CHECK(sdtune::kFactoryPresets[i].noteTrans == expectedNoteTrans[i]);
     }
-    std::cout << "  [OK] All 6 factory presets carry humanize=0, note_trans=0\n";
+    std::cout << "  [OK] Factory presets carry humanize/note_trans 0/0, 0/0, 20/15, 10/10, 10/10, 0/0\n";
 }
 
 // Fix 2026-12-23 (P1-4 (c)): the Humanize hold timer saturates at
@@ -397,6 +450,7 @@ int main()
     testScalePresetIntervals();
     testTuneToPrioritiesAndCalib();
     testVoicedOnsetSnapAndVibrato();
+    testVibratoSeparationDiscriminatesCascade();
     testHumanizeRelaxesSustainedNotes();
     testNoteTransitionGlide();
     testFactoryPresetHumanizeDefaults();

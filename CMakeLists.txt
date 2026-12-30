@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SDTune VERSION 1.1.2)
+project(SDTune VERSION 1.1.3)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,6 +14,7 @@ juce_add_plugin(SDTune
     PLUGIN_MANUFACTURER_CODE SgDr
     PLUGIN_CODE Sdtn
     FORMATS VST3
+    VERSION 1.1.3
     PRODUCT_NAME "SD-Tune"
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT TRUE

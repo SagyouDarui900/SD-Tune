@@ -28,7 +28,8 @@ struct TargetResolveResult
  *     3. To Scale -> snap m_in to nearest allowed scale pitch class (all OFF = chromatic)
  *     4. Thru -> m_target = m_in
  * - First voiced sample after centralized 50 ms reset snaps m_core & m_track IIR states cleanly
- * - 6.0 Hz 1st-order LPF vibrato extraction + TuneSpeed portamento + Nuance + Amount blend
+ * - 3.5 Hz 2-stage cascaded LPF vibrato extraction (fix 2026-12-30, 1-3;
+ *   was 6.0 Hz 1st-order) + TuneSpeed portamento + Nuance + Amount blend
  * - Note Transition (audit fix 2026-12-22, P2): a 0..200 ms glide applied
  *   to the snapped target before the TuneSpeed tracker. At 0% the glide
  *   is bypassed (mGlide == mTarget), so the pre-fix behaviour is kept.
@@ -39,7 +40,13 @@ struct TargetResolveResult
 class TargetResolver
 {
 public:
-    static constexpr double kVibratoCutoffHz = 6.0;
+    // Fix 2026-12-30 (1-3): 3.5 Hz 2-stage cascade. A 6.0 Hz 1st-order
+    // LPF attenuates a 5.5 Hz vibrato by only ~2.7 dB, so most of it
+    // stayed in mCore and the Nuance re-injection (deltaVib) was weak.
+    // Two 3.5 Hz stages leave ~29% of a 5.5 Hz vibrato in mCore, so
+    // deltaVib carries ~115% of the input vibrato amplitude (phase
+    // lag overshoot) and Nuance 0% keeps the vibrato clearly.
+    static constexpr double kVibratoCutoffHz = 3.5;
 
     void prepare(double sr) noexcept
     {
@@ -64,6 +71,12 @@ public:
     {
         hasValidPitchState = false;
         mCorePrev  = 69.0;
+        // Fix 2026-12-30 (1-3): reset() has no mIn in scope, so the
+        // second cascade stage is initialised to the same constant
+        // as the first stage here; the !hasValidPitchState block in
+        // processSample() re-initialises both from mIn on the first
+        // voiced sample.
+        mCorePrev2 = 69.0;
         mTrackPrev = 69.0;
         lastResult = { 69.0f, 69.0f, 69.0f, 0 };
         targetCacheValid = false;
@@ -211,6 +224,7 @@ public:
         if (!hasValidPitchState)
         {
             mCorePrev  = static_cast<double>(mIn);
+            mCorePrev2 = static_cast<double>(mIn);
             mTrackPrev = static_cast<double>(mTarget);
             hasValidPitchState = true;
             // Fresh pitch state: the Note Transition glide restarts at
@@ -239,10 +253,15 @@ public:
                 ++samplesSinceTargetChange;
         }
 
-        // 1. 6.0 Hz LPF skeleton trajectory & vibrato separation
-        const double mCore = vibAlpha * mCorePrev + (1.0 - vibAlpha) * static_cast<double>(mIn);
-        mCorePrev = mCore;
-        const double deltaVib = static_cast<double>(mIn) - mCore;
+        // 1. 3.5 Hz 2-stage cascaded LPF skeleton trajectory &
+        // vibrato separation (fix 2026-12-30, 1-3). Both stages share
+        // vibAlpha (one 3.5 Hz 1st-order section each); deltaVib is
+        // taken from the second stage's output.
+        const double mCore1 = vibAlpha * mCorePrev + (1.0 - vibAlpha) * static_cast<double>(mIn);
+        mCorePrev = mCore1;
+        const double mCore2 = vibAlpha * mCorePrev2 + (1.0 - vibAlpha) * mCore1;
+        mCorePrev2 = mCore2;
+        const double deltaVib = static_cast<double>(mIn) - mCore2;
 
         // 1b. Note Transition glide (P2): the TuneSpeed tracker below
         // follows mGlide instead of mTarget. At 0% the glide is a
@@ -315,7 +334,7 @@ public:
 
 private:
     double sampleRate      = 48000.0;
-    double vibAlpha        = 0.9992;
+    double vibAlpha        = 0.9995; // exp(-2*pi*3.5/48000) = 0.999542; prepare() recomputes it
     double lastCachedSpeed = -1.0;
     double cachedTuneAlpha = 0.0;
     // Note Transition glide-coefficient cache (same 1.0e-7 tolerance as
@@ -334,6 +353,7 @@ private:
 
     bool   hasValidPitchState = false;
     double mCorePrev          = 69.0;
+    double mCorePrev2         = 69.0; // 2nd cascade stage (fix 2026-12-30, 1-3)
     double mTrackPrev         = 69.0;
 
     // P2 (audit fix 2026-12-22): Note Transition glide state and

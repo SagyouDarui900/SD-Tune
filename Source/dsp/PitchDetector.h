@@ -46,6 +46,39 @@ public:
     static constexpr float  kVoicedHfRatioMax     = 0.55f;
     static constexpr float  kVoicedZcrMax         = 0.35f;
 
+    // Fix 2026-12-30 (2-1): Schmidt-trigger voicing gate. Enter
+    // (unvoiced -> voiced) is stricter than the old single
+    // thresholds; Stay (voiced -> voiced) is looser, so a frame
+    // whose metrics wobble around the old thresholds no longer
+    // chatters voiced on/off every 2 ms hop. The RMS Stay value is
+    // kVoicedRmsMinDb - 3.0f = -61.0 dB.
+    static constexpr float  kVoicedCmndfEnter     = 0.26f;
+    static constexpr float  kVoicedHfRatioEnter   = 0.50f;
+    static constexpr float  kVoicedZcrEnter       = 0.33f;
+    static constexpr float  kVoicedCmndfStay      = 0.35f;
+    static constexpr float  kVoicedHfRatioStay    = 0.60f;
+    static constexpr float  kVoicedZcrStay        = 0.38f;
+
+    // Fix 2026-12-30 (2-1): the voicing gate as a pure function of
+    // the previous frame's voiced state, so analyzeFrame() and the
+    // hysteresis test share one implementation. freqValid is applied
+    // by the caller, not here.
+    static bool voicingGate(bool prevVoiced, float rmsDb, float cmndfVal,
+                            float hfRatio, float zcr) noexcept
+    {
+        if (prevVoiced)
+        {
+            return (rmsDb >= kVoicedRmsMinDb - 3.0f)
+                && (cmndfVal <= kVoicedCmndfStay)
+                && (hfRatio <= kVoicedHfRatioStay)
+                && (zcr <= kVoicedZcrStay);
+        }
+        return (rmsDb >= kVoicedRmsMinDb)
+            && (cmndfVal <= kVoicedCmndfEnter)
+            && (hfRatio <= kVoicedHfRatioEnter)
+            && (zcr <= kVoicedZcrEnter);
+    }
+
     PitchDetector()
     {
         rawMonoRing.assign(kInputRingSize, 0.0f);
@@ -115,6 +148,24 @@ public:
     {
         prevFrameVoiced = false;
         prevF0Hz        = 0.0f;
+        // Fix 2026-12-30 (2-2): the 3-frame median filter state.
+        f0MedianBuf = {};
+        f0MedianCount = 0;
+        f0MedianIndex = 0;
+    }
+
+    // Fix 2026-12-30 (2-2): test hook for the 3-frame median filter.
+    // Feeds one clamped voiced candidate through the same
+    // medianFilterF0() analyzeFrame() uses and returns the filtered
+    // f0. It does not touch prevFrameVoiced / prevF0Hz / lastResult,
+    // but it does advance the median filter state (f0MedianBuf /
+    // f0MedianCount / f0MedianIndex), so it must only be called on a
+    // dedicated instance, never on a detector in live use.
+    float medianFilterF0ForTest(float clampedCand) noexcept
+    {
+        return medianFilterF0(std::clamp(clampedCand,
+                                          static_cast<float>(kMinFreqHz),
+                                          static_cast<float>(kMaxFreqHz)));
     }
 
     // Clears the last analysis result (voiced=false) without touching
@@ -390,10 +441,22 @@ private:
         const float zcrRateScale = static_cast<float>(sampleRate / 48000.0);
         const float zcr = rawZcr * zcrRateScale;
 
-        // Early silence exit (save YIN CPU during true silence, holds previous f0)
-        if (rmsDb < kVoicedRmsMinDb || yinWriteCount < 2 * yinWindowLen)
+        // Early silence exit (save YIN CPU during true silence, holds previous f0).
+        // Fix 2026-12-30 (M-1): the RMS cut follows the 2-1 hysteresis.
+        // A frame after a voiced frame may stay voiced down to -61 dB
+        // (Stay), so it must reach the gate instead of exiting here;
+        // only below the Stay floor is it true silence. The extra YIN
+        // work is limited to the near-silent -61..-58 dB band.
+        const float earlyExitRmsDb = prevFrameVoiced ? (kVoicedRmsMinDb - 3.0f) : kVoicedRmsMinDb;
+        if (rmsDb < earlyExitRmsDb || yinWriteCount < 2 * yinWindowLen)
         {
             prevFrameVoiced = false;
+            // Fix 2026-12-30 (2-2): an unvoiced frame ends the voiced
+            // segment, so the median filter restarts on the next voiced
+            // attack instead of mixing pre-gap candidates into it.
+            f0MedianBuf = {};
+            f0MedianCount = 0;
+            f0MedianIndex = 0;
             lastResult.voiced     = false;
             lastResult.cmndf      = 1.0f;
             lastResult.rmsDb      = rmsDb;
@@ -510,18 +573,27 @@ private:
                 tryOctaveCandidate(0.5f);
         }
 
-        // 5. Final 3-metric Voicing & Sibilance Gate
+        // 5. Final 3-metric Voicing & Sibilance Gate (fix 2026-12-30,
+        // 2-1: Schmidt trigger on prevFrameVoiced; see voicingGate()).
         const bool freqValid = (fCand >= 64.0f && fCand <= 1410.0f);
         const bool isVoiced = freqValid
-                           && (rmsDb >= kVoicedRmsMinDb)
-                           && (cmndfVal <= kVoicedCmndfMax)
-                           && (hfRatio <= kVoicedHfRatioMax)
-                           && (zcr <= kVoicedZcrMax);
+                           && voicingGate(prevFrameVoiced, rmsDb, cmndfVal, hfRatio, zcr);
 
         if (isVoiced)
         {
-            lastResult.f0Hz       = std::clamp(fCand, static_cast<float>(kMinFreqHz), static_cast<float>(kMaxFreqHz));
+            // Fix 2026-12-30 (2-2): 3-frame median filter on the
+            // voiced f0, after the octave hysteresis in section 4.
+            // The first two voiced frames pass through unchanged
+            // (attack, ~4 ms); from the third frame the median of
+            // the latest three candidates is used, so a single-frame
+            // spike outside the octave-hysteresis range is removed.
+            const float clampedCand = std::clamp(fCand, static_cast<float>(kMinFreqHz), static_cast<float>(kMaxFreqHz));
+            lastResult.f0Hz       = medianFilterF0(clampedCand);
             lastResult.confidence = std::clamp(1.0f - cmndfVal, 0.0f, 1.0f);
+            // Note (S-4): prevF0Hz takes the median-filtered f0, so
+            // the section-4 octave hysteresis on the next frame
+            // compares against a value one frame behind the raw
+            // candidate. That is the intended one-frame step delay.
             prevF0Hz              = lastResult.f0Hz;
             prevFrameVoiced       = true;
         }
@@ -530,6 +602,11 @@ private:
             // Hold lastResult.f0Hz on unvoiced frames to avoid pitch-bend spikes on consonant/vowel edges
             lastResult.confidence = 0.0f;
             prevFrameVoiced       = false;
+            // Fix 2026-12-30 (2-2): see the early-silence exit above;
+            // the median filter restarts on the next voiced attack.
+            f0MedianBuf = {};
+            f0MedianCount = 0;
+            f0MedianIndex = 0;
         }
 
         lastResult.voiced  = isVoiced;
@@ -569,6 +646,30 @@ private:
     bool             prevFrameVoiced = false;
     float            prevF0Hz        = 0.0f;
     PitchFrameResult lastResult {};
+
+    // Fix 2026-12-30 (2-2): 3-frame median filter state for f0Hz.
+    // f0MedianBuf holds the latest three voiced candidates in ring
+    // order; f0MedianCount saturates at 3.
+    std::array<float, 3> f0MedianBuf {};
+    int f0MedianCount = 0;
+    int f0MedianIndex = 0;
+
+    // Fix 2026-12-30 (2-2): returns clampedCand unchanged while
+    // fewer than three voiced candidates have been seen, then the
+    // median of the latest three. Called only for voiced frames.
+    float medianFilterF0(float clampedCand) noexcept
+    {
+        f0MedianBuf[static_cast<size_t>(f0MedianIndex)] = clampedCand;
+        f0MedianIndex = (f0MedianIndex + 1) % 3;
+        if (f0MedianCount < 3)
+            ++f0MedianCount;
+        if (f0MedianCount < 3)
+            return clampedCand;
+        const float a = f0MedianBuf[0];
+        const float b = f0MedianBuf[1];
+        const float c = f0MedianBuf[2];
+        return std::max(std::min(a, b), std::min(std::max(a, b), c));
+    }
 };
 
 } // namespace sdtune

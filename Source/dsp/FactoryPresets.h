@@ -62,7 +62,9 @@ inline constexpr FactoryPreset kFactoryPresets[] = {
         true, false, false, kChromaticMask,
         0.0f, -60.0f, 0.0f,
         0.0f,  0.0f,  0, 0.0f, 0.0f, true,
-        -60.0f, 0.0f, 0, 0.0f, 0.0f, true, 0.0f, 0.0f
+        // Fix 2026-12-30 (3-2): humanize 20%, note_trans 15%, so the
+        // new Humanize / Note Transition features are actually used.
+        -60.0f, 0.0f, 0, 0.0f, 0.0f, true, 20.0f, 15.0f
     },
     {
         "OCTAVE DOUBLE",
@@ -70,7 +72,8 @@ inline constexpr FactoryPreset kFactoryPresets[] = {
         true, false, false, kChromaticMask,
         0.0f, -60.0f, 0.0f,
         0.0f,   0.0f,  0, 0.0f, 0.0f, true,
-        -6.0f,  0.0f, -12, 0.0f, 0.0f, true, 0.0f, 0.0f
+        // Fix 2026-12-30 (3-2): humanize 10%, note_trans 10%.
+        -6.0f,  0.0f, -12, 0.0f, 0.0f, true, 10.0f, 10.0f
     },
     {
         "3RD HARMONY",
@@ -78,7 +81,8 @@ inline constexpr FactoryPreset kFactoryPresets[] = {
         true, false, false, kChromaticMask,
         0.0f, -60.0f, 0.0f,
         0.0f, -20.0f, 0, 0.0f, 0.0f, true,
-        -4.5f, 20.0f, 4, 0.0f, 1.5f, true, 0.0f, 0.0f
+        // Fix 2026-12-30 (3-2): humanize 10%, note_trans 10%.
+        -4.5f, 20.0f, 4, 0.0f, 1.5f, true, 10.0f, 10.0f
     },
     {
         "FORMANT SHIFT",

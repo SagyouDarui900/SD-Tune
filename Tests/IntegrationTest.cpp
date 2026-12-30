@@ -979,8 +979,10 @@ void testLatencyModeDeferredApply()
 }
 
 // Fix 2026-12-23 (P1-2): factory presets reset humanize /
-// note_trans to the preset values (0% for all six presets).
-// Pre-fix code left the previous values in place on preset change.
+// note_trans to the preset values. Fix 2026-12-30 (3-2): the
+// values are INIT 0%/0% and OCTAVE DOUBLE 10%/10% (they were 0%/0%
+// on all six presets before 3-2). Pre-fix code left the previous
+// values in place on preset change.
 //
 // Discrimination note (S-5): this test uses only pre-existing APIs
 // (setParam, applyFactoryPresetFromUi, setCurrentProgram), so it runs
@@ -1001,11 +1003,185 @@ void testFactoryPresetResetsHumanizeNoteTrans()
 
     setParam(proc, "humanize", 80.0f);
     setParam(proc, "note_trans", 70.0f);
-    proc.setCurrentProgram(4); // OCTAVE, host-driven, no gestures
-    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("humanize")->load()) < 0.01f);
-    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("note_trans")->load()) < 0.01f);
+    // Fix 2026-12-30: index 3 is OCTAVE DOUBLE (index 4 is 3RD
+    // HARMONY; the pre-fix comment mislabelled it). Both are 10%/10%
+    // after fix 3-2, so the values are the same either way.
+    proc.setCurrentProgram(3); // OCTAVE DOUBLE, host-driven, no gestures
+    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("humanize")->load() - 10.0f) < 0.01f);
+    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("note_trans")->load() - 10.0f) < 0.01f);
 
-    std::cout << "  [OK] factory presets reset humanize / note_trans to 0% (UI and host paths)\n";
+    std::cout << "  [OK] factory presets reset humanize / note_trans to preset values (INIT 0/0, OCTAVE 10/10; UI and host paths)\n";
+}
+
+// Fix 2026-12-30 (T-6, 3-1): MIDI sustain pedal (CC 64) in To MIDI
+// mode. Order: CC 64 = 127, Note On 60, Note Off 60, CC 64 = 0.
+// The target note must stay 60 while the pedal is down after the
+// Note Off, and must be released when the pedal is lifted. An
+// All Notes Off while the pedal is down must also lift the pedal
+// and release the held note.
+//
+// Discrimination note (S-5): this test uses only pre-existing APIs
+// (MidiMessage::controllerEvent, processBlock, telemetry), so it
+// runs unmodified on pre-fix code and fails there: pre-fix code
+// ignores CC 64, so the Note Off releases note 60 at once and the
+// tuneMode check after it fails.
+void testMidiSustainPedalCc64()
+{
+    SDTuneAudioProcessor proc;
+    proc.prepareToPlay(48000.0, 256);
+    setParam(proc, "tune_midi", 1.0f);
+    setParam(proc, "tune_scale", 1.0f);
+    setParam(proc, "tune_chord", 0.0f);
+    setParam(proc, "tune_speed", 100.0f);
+
+    juce::AudioBuffer<float> buf(2, 256);
+    juce::MidiBuffer midi;
+
+    double phase = 0.0;
+    const double inc = kTwoPi * 440.0 / 48000.0;
+    auto pushToneBlock = [&](juce::MidiBuffer& m)
+    {
+        for (int i = 0; i < 256; ++i)
+        {
+            const float v = static_cast<float>(0.5 * std::sin(phase));
+            buf.setSample(0, i, v);
+            buf.setSample(1, i, v);
+            phase += inc;
+        }
+        proc.processBlock(buf, m);
+        m.clear();
+    };
+
+    // Pedal down, then Note On 60: MIDI mode on note 60.
+    midi.addEvent(juce::MidiMessage::controllerEvent(1, 64, 127), 0);
+    for (int b = 0; b < 4; ++b)
+        pushToneBlock(midi);
+    midi.addEvent(juce::MidiMessage::noteOn(1, 60, static_cast<uint8_t>(100)), 0);
+    for (int b = 0; b < 25; ++b)
+        pushToneBlock(midi);
+    const auto pktHeld = proc.getLatestTelemetryPacket();
+    CHECK(pktHeld.voiced == 1);
+    CHECK(pktHeld.tuneMode == 2);
+    CHECK(std::abs(pktHeld.pitchTargetMidi - 60.0f) < 0.05f);
+
+    // Note Off while the pedal is down: the note must stay.
+    midi.addEvent(juce::MidiMessage::noteOff(1, 60), 0);
+    for (int b = 0; b < 25; ++b)
+        pushToneBlock(midi);
+    const auto pktSustained = proc.getLatestTelemetryPacket();
+    CHECK(pktSustained.voiced == 1);
+    CHECK(pktSustained.tuneMode == 2);
+    CHECK(std::abs(pktSustained.pitchTargetMidi - 60.0f) < 0.05f);
+
+    // Pedal up: the note is released, MIDI mode falls back to Scale.
+    midi.addEvent(juce::MidiMessage::controllerEvent(1, 64, 0), 0);
+    for (int b = 0; b < 25; ++b)
+        pushToneBlock(midi);
+    const auto pktReleased = proc.getLatestTelemetryPacket();
+    CHECK(pktReleased.tuneMode == 1);
+    CHECK(std::abs(pktReleased.pitchTargetMidi - 69.0f) < 0.1f);
+
+    // All Notes Off while the pedal is down also releases the note.
+    midi.addEvent(juce::MidiMessage::controllerEvent(1, 64, 127), 0);
+    midi.addEvent(juce::MidiMessage::noteOn(1, 64, static_cast<uint8_t>(100)), 0);
+    for (int b = 0; b < 25; ++b)
+        pushToneBlock(midi);
+    CHECK(proc.getLatestTelemetryPacket().tuneMode == 2);
+    CHECK(std::abs(proc.getLatestTelemetryPacket().pitchTargetMidi - 64.0f) < 0.05f);
+    midi.addEvent(juce::MidiMessage::noteOff(1, 64), 0);
+    for (int b = 0; b < 4; ++b)
+        pushToneBlock(midi);
+    CHECK(proc.getLatestTelemetryPacket().tuneMode == 2);
+    midi.addEvent(juce::MidiMessage::allNotesOff(1), 0);
+    for (int b = 0; b < 25; ++b)
+        pushToneBlock(midi);
+    CHECK(proc.getLatestTelemetryPacket().tuneMode == 1);
+
+    std::cout << "  [OK] MIDI CC 64 sustain holds the note past Note Off and releases on pedal up; All Notes Off clears the pedal\n";
+}
+
+// Fix 2026-12-30 (T-7, 3-2): applying NATURAL VOCAL (index 2)
+// must set humanize to 20% and note_trans to 15%, on both the UI
+// path (applyFactoryPresetFromUi) and the host path
+// (setCurrentProgram).
+//
+// Discrimination note (S-5): this test uses only pre-existing APIs,
+// so it runs unmodified on pre-fix code and fails there (NATURAL
+// VOCAL carried 0%/0% before fix 3-2).
+void testFactoryPresetNaturalVocalHumanizeNoteTrans()
+{
+    SDTuneAudioProcessor proc;
+    proc.prepareToPlay(48000.0, 256);
+    setParam(proc, "humanize", 80.0f);
+    setParam(proc, "note_trans", 70.0f);
+
+    proc.applyFactoryPresetFromUi(2); // NATURAL VOCAL, with gestures
+    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("humanize")->load() - 20.0f) < 0.01f);
+    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("note_trans")->load() - 15.0f) < 0.01f);
+
+    setParam(proc, "humanize", 80.0f);
+    setParam(proc, "note_trans", 70.0f);
+    proc.setCurrentProgram(2); // NATURAL VOCAL, host-driven, no gestures
+    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("humanize")->load() - 20.0f) < 0.01f);
+    CHECK(std::abs(proc.getAPVTS().getRawParameterValue("note_trans")->load() - 15.0f) < 0.01f);
+
+    std::cout << "  [OK] NATURAL VOCAL applies humanize 20% / note_trans 15% (UI and host paths)\n";
+}
+
+// Fix 2026-12-30 (3-4): A/B slot switching also swaps the program
+// numbers, and the other slot's program persists across save/load
+// (abOtherProgram). No pre-fix test covered the program number, so
+// this is a new consistency test for 3-4; the pre-fix behaviour
+// (program stays on the pre-swap slot) fails the first toggle-back
+// CHECK when run against pre-fix code with only this test ported.
+void testABSlotProgramSwap()
+{
+    SDTuneAudioProcessor proc;
+    proc.prepareToPlay(48000.0, 256);
+    proc.setCurrentProgram(2); // NATURAL VOCAL on slot A
+    CHECK(proc.getCurrentProgram() == 2);
+
+    proc.toggleAB(); // first toggle: seeds the other slot, program stays 2
+    CHECK(proc.isSlotBActive());
+    CHECK(proc.getCurrentProgram() == 2);
+
+    proc.setCurrentProgram(0); // INIT on slot B
+    CHECK(proc.getCurrentProgram() == 0);
+
+    proc.toggleAB(); // back to slot A: program 2
+    CHECK(!proc.isSlotBActive());
+    CHECK(proc.getCurrentProgram() == 2);
+
+    proc.toggleAB(); // to slot B again: program 0
+    CHECK(proc.isSlotBActive());
+    CHECK(proc.getCurrentProgram() == 0);
+
+    // Save while slot B is active (current 0, other 2) and reload:
+    // toggling back must restore program 2.
+    juce::MemoryBlock state;
+    proc.getStateInformation(state);
+    SDTuneAudioProcessor proc2;
+    proc2.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+    CHECK(proc2.isSlotBActive());
+    CHECK(proc2.getCurrentProgram() == 0);
+    proc2.toggleAB();
+    CHECK(!proc2.isSlotBActive());
+    CHECK(proc2.getCurrentProgram() == 2);
+
+    // Old states without abOtherProgram load with the other slot's
+    // program defaulting to the current program.
+    auto xml = juce::AudioProcessor::getXmlFromBinary(state.getData(), static_cast<int>(state.getSize()));
+    CHECK(xml != nullptr);
+    xml->removeAttribute("abOtherProgram");
+    juce::MemoryBlock oldState;
+    juce::AudioProcessor::copyXmlToBinary(*xml, oldState);
+    SDTuneAudioProcessor proc3;
+    proc3.setStateInformation(oldState.getData(), static_cast<int>(oldState.getSize()));
+    CHECK(proc3.getCurrentProgram() == 0);
+    proc3.toggleAB();
+    CHECK(proc3.getCurrentProgram() == 0); // defaulted to the current program
+
+    std::cout << "  [OK] A/B toggle swaps the program numbers and abOtherProgram persists across save/load\n";
 }
 
 // Fix 2026-12-23 (P2-b): the limiter GR is published once per block
@@ -1076,6 +1252,9 @@ int main()
     testCalibAndTransSmoothing();
     testLatencyModeDeferredApply();
     testFactoryPresetResetsHumanizeNoteTrans();
+    testMidiSustainPedalCc64();
+    testFactoryPresetNaturalVocalHumanizeNoteTrans();
+    testABSlotProgramSwap();
     testLimiterGrPublished();
 
     std::cout << "All IntegrationTest checks PASSED.\n";

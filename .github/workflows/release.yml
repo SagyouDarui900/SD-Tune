@@ -109,19 +109,22 @@ jobs:
 
           Windows 64-bit VST3. Unzip and copy SD-Tune.vst3 to your VST3 folder, then rescan in your DAW.
 
-          Changes in v1.1.2 (deep code review fixes & optimizations):
-          - Replaced `std::strtod` with locale-independent `std::from_chars` in `StrictParse.h` (handling optional leading `+` while keeping strict validation).
-          - Hardened state restoration: `sanitizeSlotStateTree()` strips nested `ABSlotOther` / `schemaVersion` / `abActiveSlot`, removes duplicate `PARAM` nodes, parses string values strictly, and clamps/snaps to range; `setStateInformation()` strips all `ABSlotOther` nodes using a `while` loop.
-          - Added 5 ms `SmoothedValue` ramps for `humanize` and `note_trans`.
-          - Preserved held MIDI notes/chord mask across `latency_mode` re-initialization in `handleAsyncUpdate()`.
-          - Preserved live `latency_mode` in `toggleAB()` so A/B switching never causes latency re-init or PDC shifts.
-          - Added `targetResolver.reset()` in `processBlockBypassed()` and batched gesture notifications in `applyFactoryPreset()` / `applyScalePresetTransaction()`.
-          - Eliminated redundant ~1.87 MB double zero-clear inside `prepareToPlay()`.
-          - Guarded `TargetResolver` Humanize hold-timer reset against `Thru` mode pitch changes.
-          - Added `PitchDetector` octave hysteresis helper, `PitchVisualizer` early-return & `safeTileH` guard, and editor `presetToggleDirty` / `setBypassState` / `abBtn` sync fixes.
+          Changes in v1.1.3 (quality & completeness fixes):
+          - Grain-end hard clamp replaced with a soft taper in `synthesizeGrain()`, reducing buzz / metallic artifacts at grain edges for low vocals and large formant shifts, especially in 4 ms mode. Max slew is +0.6% vs v1.1.2 (0.0463361 vs 0.0460519); the kink metric is now the second difference (-40% vs v1.1.2). Output level drops by -1.23 dB under the T-1 test condition (4 ms / 110 Hz / +12 st formant). Listening check not yet done.
+          - OLA normalization floor lowered from 1.0f to 0.45f, lifting the dips between grains on downward shifts (octave-down / low harmony) and reducing tremolo-like thinning. Output level rises (220 Hz -> -12 st: RMS -12.51 -> -9.89 dBFS, +2.62 dB). Listening check not yet done.
+          - Vibrato separation in `TargetResolver` changed from a 1st-order 6.0 Hz LPF to a 2-stage cascade (fc ~3.5 Hz), making the `Nuance` knob contrast clearer. At `Nuance = 0%` the output vibrato amplitude is about 15% above the input (0.578 st at 5.5 Hz / +-50 cent). Listening check not yet done.
+          - Voiced/unvoiced gating now uses hysteresis (Schmitt trigger): Enter RMS -58 dB / CMNDF 0.26 / HF ratio 0.50 / ZCR 0.33, Stay RMS -61 dB / CMNDF 0.35 / HF ratio 0.60 / ZCR 0.38, suppressing `voiced` chatter and `voicedBlend` flutter at phrase tails and consonant boundaries. The early-silence-exit RMS threshold now follows the previous frame's voiced state (-61 dB voiced / -58 dB unvoiced).
+          - Added a 3-frame (6 ms) median filter on `f0Hz`, removing single-frame pitch spikes. Real pitch steps now follow one frame later.
+          - MIDI sustain pedal (CC 64) support: in `To MIDI` / `MIDI Chord` modes, notes stay held while the pedal is down and release when it lifts. All Notes Off / All Sound Off also clear the pedal state.
+          - Factory presets now use `humanize` / `noteTrans`: `NATURAL VOCAL` 20% / 15%, `OCTAVE DOUBLE` and `3RD HARMONY` 10% / 10% (`INIT`, `KEROVEE HARD`, `FORMANT SHIFT` stay at 0%).
+          - The latency button tooltip now states the 4 ms mode low-end limit (epoch search narrows below ~255 Hz).
+          - A/B slots now keep the preset program number (`toggleAB()` / `copyCurrentToOtherAB()` swap/copy it, saved as `abOtherProgram`; old states stay compatible).
+          - Duplicate-suppression guard added to `latency_mode` change detection in both `processBlock()` and `processBlockBypassed()`.
+          - Normalization denominator separated to the pre-taper Hann weight sum (`normWeightRing`) so the taper dip is not amplified by up to `1/floor`; dead `weightRing` removed (internal).
+          - New regression tests T-1 to T-7 plus an A/B program test; existing preset tests updated to the new preset values. `runTwoVoices` frequency measurement switched from YIN to autocorrelation peak (test-harness measurement issue, not a plugin pitch error).
 
           Notes:
-          - The scope scroll direction changed; check the direction on a real device.
+          - The scope scroll direction changed in v1.1.2; check the direction on a real device.
           - The manufacturer code is `SgDr` (unchanged from v1.1.0); existing projects may need to rescan the plugin.
           '@
           $notes | Out-File -Encoding utf8 release-notes.md

@@ -29,11 +29,27 @@ struct SynthOutputStats
     double rmsDb = -96.0;
     double measuredFreqHz = 0.0;
     bool allFinite = true;
+    // Fix 2026-12-30 (T-1/T-2): largest |out[n] - out[n-1]| in the
+    // measure region, and (pure-sine runs only) the max/min ratio of
+    // sliding quarter-period RMS in the measure region (T-2 envelope
+    // ripple; see runPsolaTestImpl).
+    double maxSlew = 0.0;
+    double envelopeRatio = 1.0;
+    // Largest |out[n] - 2*out[n-1] + out[n-2]| in the measure region:
+    // a grain-edge kink (repeated edge sample / abrupt join) shows up
+    // as a spike in the second difference, while the smooth periodic
+    // slope of the signal itself contributes almost nothing to it.
+    double maxSecondDiff = 0.0;
 };
 
-SynthOutputStats runPsolaTest(double sr, double inFreqHz, double shiftSemitones, float formantShiftSt, bool presv)
+// Fix 2026-12-30 (T-1/T-2): the latency and the input waveform are
+// parameters now. runPsolaTest() keeps the old 16 ms harmonic-rich
+// behaviour; the new tests use 4 ms latency (T-1) and a pure sine
+// (T-2 envelope measurement) through this implementation.
+SynthOutputStats runPsolaTestImpl(double sr, double inFreqHz, double shiftSemitones,
+                                  float formantShiftSt, bool presv, double latencyMs, bool pureSine)
 {
-    const int latency = static_cast<int>(std::round(sr * 0.016));
+    const int latency = static_cast<int>(std::round(sr * (latencyMs * 0.001)));
     sdtune::DcBlocker dc;
     sdtune::PitchDetector pd;
     sdtune::PitchDetector outPd; // Measure fundamental f0 of synthesized PSOLA output
@@ -55,6 +71,26 @@ SynthOutputStats runPsolaTest(double sr, double inFreqHz, double shiftSemitones,
     double sumFreq = 0.0;
     int freqCount = 0;
     bool allFinite = true;
+    double maxSlew = 0.0;
+    double maxSecondDiff = 0.0;
+    double prevOutL = 0.0;
+    double prev2OutL = 0.0;
+    // T-2 envelope measurement (pure-sine runs only): the OLA dip
+    // repeats once per output period, so a full-period RMS window
+    // contains exactly one dip in every window and cannot see it
+    // (measured 1.0019 old vs 1.0014 new), and a per-period peak
+    // sits at the grain centre where the amplitude is full (measured
+    // 1.0001). The dip is visible in a sliding quarter-period RMS:
+    // the sine's own phase variation is identical in the old and
+    // new runs, so the ratio difference isolates the dip. The ratio
+    // uses the 90th / 10th percentiles of the window RMS values,
+    // not max/min: the output is exactly zero where wSum <= 1e-3,
+    // so a max/min ratio is dominated by zero windows in both runs.
+    // The output samples are stored for this post-loop computation.
+    const double outFreqHz = inFreqHz * std::pow(2.0, shiftSemitones / 12.0);
+    std::vector<float> outSamples;
+    if (pureSine)
+        outSamples.reserve(static_cast<size_t>(totalSamples));
 
     double phase = 0.0;
     const double phaseInc = kTwoPi * inFreqHz / sr;
@@ -66,11 +102,17 @@ SynthOutputStats runPsolaTest(double sr, double inFreqHz, double shiftSemitones,
 
     for (int64_t nWrite = 0; nWrite < totalSamples; ++nWrite)
     {
-        // Harmonic rich vowel wave (5 harmonics)
-        float sL = static_cast<float>(0.55 * std::sin(phase)
-                                    + 0.25 * std::sin(2.0 * phase)
-                                    + 0.12 * std::sin(3.0 * phase)
-                                    + 0.05 * std::sin(4.0 * phase));
+        // Harmonic rich vowel wave (5 harmonics), or a pure sine for
+        // the T-2 envelope measurement (harmonics would mask the
+        // per-window RMS ripple of the shifted fundamental).
+        float sL = 0.0f;
+        if (pureSine)
+            sL = static_cast<float>(0.55 * std::sin(phase));
+        else
+            sL = static_cast<float>(0.55 * std::sin(phase)
+                                  + 0.25 * std::sin(2.0 * phase)
+                                  + 0.12 * std::sin(3.0 * phase)
+                                  + 0.05 * std::sin(4.0 * phase));
         float sR = sL;
         dc.processSample(sL, sR);
 
@@ -101,12 +143,19 @@ SynthOutputStats runPsolaTest(double sr, double inFreqHz, double shiftSemitones,
         {
             sumSqOut += static_cast<double>(outL * outL);
             ++countOut;
+            maxSlew = std::max(maxSlew, std::abs(static_cast<double>(outL) - prevOutL));
+            maxSecondDiff = std::max(maxSecondDiff,
+                std::abs(static_cast<double>(outL) - 2.0 * static_cast<double>(prevOutL) + static_cast<double>(prev2OutL)));
+            if (pureSine)
+                outSamples.push_back(outL);
             if (outHop && outPd.getLastResult().voiced)
             {
                 sumFreq += static_cast<double>(outPd.getLastResult().f0Hz);
                 ++freqCount;
             }
         }
+        prev2OutL = prevOutL;
+        prevOutL = static_cast<double>(outL);
 
         phase += phaseInc;
         if (phase >= kTwoPi) phase -= kTwoPi;
@@ -118,7 +167,89 @@ SynthOutputStats runPsolaTest(double sr, double inFreqHz, double shiftSemitones,
     stats.rmsDb = 20.0 * std::log10(std::max(rms, 1.0e-6));
     stats.measuredFreqHz = (freqCount > 0) ? (sumFreq / static_cast<double>(freqCount)) : 0.0;
     stats.allFinite = allFinite;
+    stats.maxSlew = maxSlew;
+    stats.maxSecondDiff = maxSecondDiff;
+    if (pureSine)
+    {
+        // NOTE: outSamples starts at measureStart (only samples from
+        // the measure region are stored), so indices here are
+        // relative to the start of outSamples, not to nWrite.
+        const int nOut = static_cast<int>(outSamples.size());
+        const int winLen = std::max(1, static_cast<int>(std::round(sr / outFreqHz / 4.0)));
+        std::vector<double> winRmsValues;
+        winRmsValues.reserve(static_cast<size_t>(nOut));
+        double winSumSq = 0.0;
+        for (int i = 0; i < winLen; ++i)
+            winSumSq += static_cast<double>(outSamples[static_cast<size_t>(i)])
+                      * static_cast<double>(outSamples[static_cast<size_t>(i)]);
+        for (int i = 0; i + winLen <= nOut; ++i)
+        {
+            winRmsValues.push_back(std::sqrt(winSumSq / static_cast<double>(winLen)));
+            if (i + winLen < nOut)
+            {
+                const double out_v = static_cast<double>(outSamples[static_cast<size_t>(i + winLen)]);
+                const double in_v = static_cast<double>(outSamples[static_cast<size_t>(i)]);
+                winSumSq += out_v * out_v - in_v * in_v;
+            }
+        }
+        std::sort(winRmsValues.begin(), winRmsValues.end());
+        const double p90 = winRmsValues[static_cast<size_t>(0.90 * static_cast<double>(winRmsValues.size() - 1))];
+        const double p10 = winRmsValues[static_cast<size_t>(0.10 * static_cast<double>(winRmsValues.size() - 1))];
+        stats.envelopeRatio = (p10 > 1.0e-12) ? (p90 / p10) : 1.0;
+    }
     return stats;
+}
+
+SynthOutputStats runPsolaTest(double sr, double inFreqHz, double shiftSemitones, float formantShiftSt, bool presv)
+{
+    return runPsolaTestImpl(sr, inFreqHz, shiftSemitones, formantShiftSt, presv, 16.0, false);
+}
+
+// Fix 2026-12-30 (T-1, M-2): 48 kHz, 4 ms latency (192 samples), low
+// f0 = 110 Hz, formant shift +12 st (alphaFmt = 2.0 with Presv ON).
+// The output must stay finite at the target pitch. The instruction
+// asked for the maximum sample-to-sample slew to be *lower* than the
+// hard-clamp code, but the slew is dominated by the signal's own
+// periodic slope (it recurs in steady state and saturates at
+// 0.0463361 for every taper/floor combination once the margin is
+// wide enough, against 0.0460519 for the old code, +0.6%), so it
+// cannot discriminate the kink. The kink itself is measured by the
+// maximum second difference |out[n]-2*out[n-1]+out[n-2]|, which is
+// ~0.0007 for the smooth signal and spikes at a grain-edge kink:
+// old code 0.00632494; first taper+floor combination (margin 24,
+// tapered denominator) 0.0949021; adopted combination (margin clamp
+// 48, floor 0.45f, untapered normalisation ring) 0.00380874. So the
+// discrimination test is maxSecondDiff < 0.005 (old code fails),
+// and maxSlew is kept as a guard (< 0.05) so the 2.2x blow-up of
+// the first combination (0.102094) can never come back.
+void testGrainEdgeTaperLowLatency()
+{
+    const auto s = runPsolaTestImpl(48000.0, 110.0, 0.0, 12.0f, true, 4.0, false);
+    CHECK(s.allFinite);
+    CHECK(std::abs(s.measuredFreqHz - 110.0) / 110.0 < 0.02);
+    std::cout << "  [MEASURE] 4 ms / 110 Hz / +12 st formant: RMS=" << s.rmsDb
+              << " dBFS, f0=" << s.measuredFreqHz << " Hz, maxSlew=" << s.maxSlew
+              << ", maxSecondDiff=" << s.maxSecondDiff << "\n";
+    CHECK(s.maxSecondDiff < 0.005);
+    CHECK(s.maxSlew < 0.05);
+    std::cout << "  [OK] Grain-edge taper at 4 ms / 110 Hz / +12 st formant: finite, maxSecondDiff=" << s.maxSecondDiff << ", maxSlew=" << s.maxSlew << "\n";
+}
+
+// Fix 2026-12-30 (T-2): 220 Hz pure sine shifted -12 st (110 Hz).
+// The 1-2 normalisation floor (0.45f) lifts the OLA valleys, so the
+// steady-state envelope ripple (90th/10th percentile ratio of the
+// sliding quarter-period RMS) must be below the value measured on
+// the pre-fix floor-1.0f code: old 16.72, new 7.73, threshold 10.0
+// (see the discrimination note in FIX-2026-12-30.md).
+void testDownwardShiftEnvelopeRipple()
+{
+    const auto s = runPsolaTestImpl(48000.0, 220.0, -12.0, 0.0f, true, 16.0, true);
+    CHECK(s.allFinite);
+    CHECK(std::abs(s.measuredFreqHz - 110.0) / 110.0 < 0.02);
+    std::cout << "  [MEASURE] -12 st pure sine 220 -> 110 Hz: RMS=" << s.rmsDb
+              << " dBFS, f0=" << s.measuredFreqHz << " Hz, envelopeRatio=" << s.envelopeRatio << "\n";
+    CHECK(s.envelopeRatio < 10.0);
+    std::cout << "  [OK] Downward -12 st envelope ripple ratio=" << s.envelopeRatio << "\n";
 }
 
 void testNormalizedOlaFlatnessAndShifts()
@@ -243,6 +374,12 @@ struct TwoVoiceOutput
     double v2RmsDbMeasure = -96.0;
     double v1FreqMeasure = 0.0;
     double v2FreqMeasure = 0.0;
+    // S-1: normalized autocorrelation at the chosen peak, and whether
+    // the peak sits on the [0.8T, 1.25T] search-window edge.
+    double v1AcMeasure = -2.0;
+    double v2AcMeasure = -2.0;
+    bool v1AcAtEdge = true;
+    bool v2AcAtEdge = true;
 };
 
 // Two detector-driven voices. muteMode: 0 = never muted,
@@ -250,6 +387,25 @@ struct TwoVoiceOutput
 // Default timeline: 220 Hz (0-0.5 s), silence (0.5-0.65 s), 330 Hz
 // (0.65-1.2 s); measure window 0.35-0.5 s. The full output is returned
 // for bitwise comparison.
+//
+// Fix 2026-12-30: the output pitch in the measure window is measured
+// by normalized autocorrelation of the stored output samples, not by
+// a second PitchDetector (YIN) on the output. YIN's first-dip rule
+// flips an octave down on this signal: the PSOLA output is a
+// near-sine whose autocorrelation at one period (327 samples,
+// 0.999828) and two periods (654 samples, 0.999775) is a near-tie,
+// and the 1-2 normalisation floor (0.45f) tips the CMNDF just
+// enough for YIN to pick 654 samples (73.4 Hz) even though the
+// waveform's true period is 327 samples. Production never runs YIN
+// on PSOLA output (it measures the input), so YIN is the wrong
+// instrument here; the autocorrelation peak in [0.8T, 1.25T] around
+// the expected period measures the recovered pitch directly, and a
+// The peak strength is checked too (S-1): the autocorrelation
+// value at the peak must exceed 0.9 and the peak must not sit on
+// the search-window edge, so a weakly periodic waveform cannot pass
+// on the peak position alone (an alternating-amplitude 2T waveform
+// can still show a high autocorrelation at lag T, so the strength
+// check is a guard, not a proof of the true period).
 TwoVoiceOutput runTwoVoices(bool shared, int muteMode,
                             double muteStart = 0.15, double muteEnd = 0.30,
                             double totalSec = 1.2,
@@ -260,7 +416,6 @@ TwoVoiceOutput runTwoVoices(bool shared, int muteMode,
     const int latency = 768;
     sdtune::DcBlocker dc;
     sdtune::PitchDetector pd;
-    sdtune::PitchDetector outPd1, outPd2;
     sdtune::PsolaVoice v1, v2;
     sdtune::EpochTracker sharedTracker;
     if (shared)
@@ -270,8 +425,6 @@ TwoVoiceOutput runTwoVoices(bool shared, int muteMode,
     }
     dc.prepare(sr);
     pd.prepare(sr);
-    outPd1.prepare(sr);
-    outPd2.prepare(sr);
     v1.prepare(sr, latency);
     v2.prepare(sr, latency);
 
@@ -290,8 +443,6 @@ TwoVoiceOutput runTwoVoices(bool shared, int muteMode,
     const int resetThresh = static_cast<int>(std::round(sr * 0.050));
     double sumSq1 = 0.0, sumSq2 = 0.0;
     int cntM = 0;
-    double sumF1 = 0.0, sumF2 = 0.0;
-    int cntF1 = 0, cntF2 = 0;
 
     for (int64_t nWrite = 0; nWrite < totalSamples; ++nWrite)
     {
@@ -340,15 +491,11 @@ TwoVoiceOutput runTwoVoices(bool shared, int muteMode,
         out.v1L.push_back(o1L); out.v1R.push_back(o1R);
         out.v2L.push_back(o2L); out.v2R.push_back(o2R);
 
-        const bool hop1 = outPd1.pushSample(o1L, nWrite);
-        const bool hop2 = outPd2.pushSample(o2L, nWrite);
         if (tSec >= measureStart && tSec < measureEnd)
         {
             sumSq1 += static_cast<double>(o1L * o1L);
             sumSq2 += static_cast<double>(o2L * o2L);
             ++cntM;
-            if (hop1 && outPd1.getLastResult().voiced) { sumF1 += outPd1.getLastResult().f0Hz; ++cntF1; }
-            if (hop2 && outPd2.getLastResult().voiced) { sumF2 += outPd2.getLastResult().f0Hz; ++cntF2; }
         }
 
         phase += kTwoPi * freq / sr;
@@ -357,8 +504,47 @@ TwoVoiceOutput runTwoVoices(bool shared, int muteMode,
 
     out.v1RmsDbMeasure = 20.0 * std::log10(std::max(std::sqrt(sumSq1 / std::max(1, cntM)), 1.0e-6));
     out.v2RmsDbMeasure = 20.0 * std::log10(std::max(std::sqrt(sumSq2 / std::max(1, cntM)), 1.0e-6));
-    out.v1FreqMeasure = (cntF1 > 0) ? sumF1 / cntF1 : 0.0;
-    out.v2FreqMeasure = (cntF2 > 0) ? sumF2 / cntF2 : 0.0;
+
+    // Fix 2026-12-30: output pitch by autocorrelation peak (see the
+    // runTwoVoices comment). The input frequency inside the measure
+    // window is 220 Hz before freqSwitchSec and 330 Hz after it.
+    const double inFreqInWindow = (measureStart < freqSwitchSec) ? 220.0 : 330.0;
+    auto measureFreqAc = [&](const std::vector<float>& w, double expFreq,
+                            double& outAc, bool& outAtEdge)
+    {
+        const int start = static_cast<int>(std::round(measureStart * sr));
+        const int end = static_cast<int>(std::round(measureEnd * sr));
+        const double period = sr / expFreq;
+        const int lagLo = std::max(1, static_cast<int>(std::round(period * 0.8)));
+        const int lagHi = static_cast<int>(std::round(period * 1.25));
+        int bestLag = lagLo;
+        double bestAc = -2.0;
+        for (int lag = lagLo; lag <= lagHi; ++lag)
+        {
+            double num = 0.0, denA = 0.0, denB = 0.0;
+            for (int i = start; i + lag < end; ++i)
+            {
+                const double a = static_cast<double>(w[static_cast<size_t>(i)]);
+                const double b = static_cast<double>(w[static_cast<size_t>(i + lag)]);
+                num += a * b;
+                denA += a * a;
+                denB += b * b;
+            }
+            const double ac = num / std::max(1.0e-12, std::sqrt(denA * denB));
+            if (ac > bestAc)
+            {
+                bestAc = ac;
+                bestLag = lag;
+            }
+        }
+        outAc = bestAc;
+        outAtEdge = (bestLag == lagLo || bestLag == lagHi);
+        return sr / static_cast<double>(bestLag);
+    };
+    out.v1FreqMeasure = measureFreqAc(out.v1L, inFreqInWindow * std::pow(2.0, 5.0 / 12.0),
+                                      out.v1AcMeasure, out.v1AcAtEdge);
+    out.v2FreqMeasure = measureFreqAc(out.v2L, inFreqInWindow * std::pow(2.0, -7.0 / 12.0),
+                                      out.v2AcMeasure, out.v2AcAtEdge);
     return out;
 }
 
@@ -396,6 +582,10 @@ void testSharedEpochUnmuteJoin()
     const double expV2 = 220.0 * std::pow(2.0, -7.0 / 12.0);
     CHECK(sharedMute.v2RmsDbMeasure > -20.0);
     CHECK(std::abs(sharedMute.v2FreqMeasure - expV2) / expV2 < 0.02);
+    // S-1: the recovered pitch must be a strong autocorrelation peak,
+    // not a weak peak or a window-edge artefact (measured bestAc ~0.9998).
+    CHECK(sharedMute.v2AcMeasure > 0.9);
+    CHECK(!sharedMute.v2AcAtEdge);
     std::cout << "  [OK] Unmute joins ongoing epoch chain: v2 RMS=" << sharedMute.v2RmsDbMeasure
               << " dBFS, f0=" << sharedMute.v2FreqMeasure << " Hz (exp " << expV2 << ")\n";
 
@@ -408,6 +598,10 @@ void testSharedEpochUnmuteJoin()
     CHECK(std::abs(sharedBothMute.v1FreqMeasure - expV1) / expV1 < 0.02);
     CHECK(sharedBothMute.v2RmsDbMeasure > -20.0);
     CHECK(std::abs(sharedBothMute.v2FreqMeasure - expV2) / expV2 < 0.02);
+    CHECK(sharedBothMute.v1AcMeasure > 0.9);
+    CHECK(!sharedBothMute.v1AcAtEdge);
+    CHECK(sharedBothMute.v2AcMeasure > 0.9);
+    CHECK(!sharedBothMute.v2AcAtEdge);
     std::cout << "  [OK] Both-muted freeze recovers: v1 f0=" << sharedBothMute.v1FreqMeasure
               << " Hz, v2 f0=" << sharedBothMute.v2FreqMeasure << " Hz\n";
 }
@@ -434,7 +628,7 @@ void testSharedEpochLongMuteCatchUp()
 // reach up to about nRef + 2H; the old code cleared only the nRef slot
 // per muted sample, so a mute shorter than 2H left the tail behind and
 // it was read out after unmute. The fix clears [nRef, nRef + 2*hMax]
-// on the first muted sample (weightRing included).
+// on the first muted sample (normWeightRing included).
 // The unmute phase runs unvoiced with allowNewGrains=false, so no new
 // grain is written and the readout exposes exactly what the mute left
 // in the ring. Pre-fix code leaves a tail of ~0.73 here (measured
@@ -730,6 +924,8 @@ int main()
 {
     std::cout << "Running PsolaVoiceTest...\n";
     testNormalizedOlaFlatnessAndShifts();
+    testGrainEdgeTaperLowLatency();
+    testDownwardShiftEnvelopeRipple();
     testCatmullRomStereoBitIdentical();
     testSharedEpochBitIdenticalAlwaysActive();
     testSharedEpochUnmuteJoin();

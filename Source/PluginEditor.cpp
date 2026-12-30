@@ -334,7 +334,10 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
     // so the host re-compensates to the new delay.
     latencyButton.setClickingTogglesState(false);
     latencyButton.setComponentID("latency_mode");
-    latencyButton.setTooltip("Latency mode: click to cycle 16 ms (default) -> 8 ms -> 4 ms. Switching re-initialises the DSP.");
+    // Fix 2026-12-30 (3-3): the 4 ms mode narrows the epoch search
+    // below ~255 Hz, so the tooltip says so. Layout and button size
+    // are unchanged.
+    latencyButton.setTooltip("Latency Mode: 16 ms (best low-end quality) / 8 ms / 4 ms (live monitoring, recommended above ~255 Hz).");
     latencyButton.onClick = [this]
     {
         if (auto* param = audioProcessor.getAPVTS().getParameter("latency_mode"))
