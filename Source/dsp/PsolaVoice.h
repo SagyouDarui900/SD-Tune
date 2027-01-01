@@ -174,17 +174,27 @@ public:
 private:
     static constexpr int64_t kNoStamp = INT64_MIN;
 
-    static int64_t findPeakInWindow(const std::vector<float>& bpfRing, int64_t startPos, int64_t endPos) noexcept
+    static int64_t findPeakInWindow(const std::vector<float>& bpfRing, int64_t startPos, int64_t endPos,
+                                    double preferredPos = -1.0) noexcept
     {
         int64_t bestPos = startPos;
-        float bestVal = bpfRing[static_cast<size_t>(startPos & PitchDetector::kInputRingMask)];
+        const double halfSpan = std::max(1.0, static_cast<double>(endPos - startPos) * 0.5);
+        auto scoreAt = [&](int64_t idx) noexcept -> float
+        {
+            const float v = bpfRing[static_cast<size_t>(idx & PitchDetector::kInputRingMask)];
+            if (preferredPos < 0.0)
+                return v;
+            const double normDist = std::min(1.0, std::abs(static_cast<double>(idx) - preferredPos) / halfSpan);
+            return v * static_cast<float>(1.0 - 0.25 * normDist);
+        };
+        float bestScore = scoreAt(startPos);
 
         for (int64_t idx = startPos + 1; idx <= endPos; ++idx)
         {
-            const float v = bpfRing[static_cast<size_t>(idx & PitchDetector::kInputRingMask)];
-            if (v > bestVal)
+            const float s = scoreAt(idx);
+            if (s > bestScore)
             {
-                bestVal = v;
+                bestScore = s;
                 bestPos = idx;
             }
         }
@@ -473,9 +483,14 @@ public:
             alphaFmt = cachedAlphaFmt;
         }
 
-        // Grain half-length H: clamp(round(min(T0, Tout)), H_min, H_max)
-        // Ensures 2-grain overlap without destructive phase cancellation at +12 st and clean separation at -12 st
-        const double desiredH = std::min(T0, Tout);
+        // Grain half-length H:
+        //  - Standard case: clamp(round(min(T0, Tout)), H_min, H_max)
+        //  - Downward shift with formant preserve OFF (alphaFmt < 1): expand H
+        //    up to min(Tout, T0 / alphaFmt) so the read span stays within one
+        //    input period while achieving full OLA overlap (zero valley dropout).
+        const double desiredH = (alphaFmt < 1.0 && Tout > T0)
+            ? std::min(Tout, T0 / std::max(alphaFmt, 1.0e-4))
+            : std::min(T0, Tout);
         const int H = std::clamp(static_cast<int>(std::round(desiredH)), hMin, hMax);
 
         // 1. Maintain native-rate EPOCH marks up to nWrite - 4 (shared:

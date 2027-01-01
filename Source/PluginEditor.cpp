@@ -193,6 +193,13 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
         // dontSendNotification, so preset application never fires this.
         scaleNoteButtons[i].onClick = [this] { markScaleCustom(); };
     }
+    // Keep black keys above white keys in z-order so neighboring white keys
+    // never cover the right half of black keys or clip their '#' labels.
+    for (size_t i = 0; i < 12; ++i)
+    {
+        if (kIsBlack[i])
+            scaleNoteButtons[i].toFront(false);
+    }
 
     scalePresetButton.setClickingTogglesState(false);
     // Priority 24: SCALE PRESET is a stateless single action (it only
@@ -318,6 +325,8 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
     setupKnob(t1FineKnob,  "t1_fine",  "FINE",  true,  fmtFine, makeParseStandard("t1_fine"));
     setupKnob(t1ShiftKnob, "t1_shift", "SHIFT", true,  fmtShift, makeParseStandard("t1_shift"));
     setupToggleButton(t1PresvButton, "t1_presv", "PRESV", false, t1PresvAttachment);
+    setupToggleButton(t1DiatonicButton, "t1_diatonic", "DIAT", false, t1DiatonicAttachment);
+    t1DiatonicButton.setTooltip("Diatonic scale-degree shift for Tone 1 (OFF = semitones).");
 
     // Column 4: TONE 2 (HARMONY)
     setupKnob(t2LevelKnob, "t2_level", "LEVEL", false, fmtDb, makeParseDb("t2_level"));
@@ -326,6 +335,8 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
     setupKnob(t2FineKnob,  "t2_fine",  "FINE",  true,  fmtFine, makeParseStandard("t2_fine"));
     setupKnob(t2ShiftKnob, "t2_shift", "SHIFT", true,  fmtShift, makeParseStandard("t2_shift"));
     setupToggleButton(t2PresvButton, "t2_presv", "PRESV", false, t2PresvAttachment);
+    setupToggleButton(t2DiatonicButton, "t2_diatonic", "DIAT", false, t2DiatonicAttachment);
+    t2DiatonicButton.setTooltip("Diatonic scale-degree shift for Tone 2 (OFF = semitones).");
 
     // Latency mode cycler in the second header row (audit fix
     // 2026-12-22, P2; moved from the sidebar in the two-row header
@@ -337,7 +348,7 @@ SDTuneAudioProcessorEditor::SDTuneAudioProcessorEditor(SDTuneAudioProcessor& p)
     // Fix 2026-12-30 (3-3): the 4 ms mode narrows the epoch search
     // below ~255 Hz, so the tooltip says so. Layout and button size
     // are unchanged.
-    latencyButton.setTooltip("Latency Mode: 16 ms (best low-end quality) / 8 ms / 4 ms (live monitoring, recommended above ~255 Hz).");
+    latencyButton.setTooltip("Latency Mode: 16 ms (best low-end quality) / 8 ms (epoch window narrows below ~126 Hz) / 4 ms (live monitoring, recommended above ~255 Hz).");
     latencyButton.onClick = [this]
     {
         if (auto* param = audioProcessor.getAPVTS().getParameter("latency_mode"))
@@ -434,6 +445,7 @@ void SDTuneAudioProcessorEditor::setupKnob(LabeledKnob& knob, const juce::String
 
     knob.label.setText(name, juce::dontSendNotification);
     knob.label.setJustificationType(juce::Justification::centred);
+    knob.label.setColour(juce::Label::textColourId, lookAndFeel.getCurrentPalette().textMain);
     knob.label.setFont(lookAndFeel.monoFont(11.5f));
     addAndMakeVisible(knob.label);
 }
@@ -544,15 +556,8 @@ std::array<bool, 12> SDTuneAudioProcessorEditor::readScaleMask() const
 
 void SDTuneAudioProcessorEditor::markScaleCustom()
 {
-    // Record the post-toggle mask so the timer's external-change
-    // detection does not immediately re-derive (and possibly
-    // un-custom) the name for a manual note-button edit.
     lastScaleMaskCache = readScaleMask();
-    if (! scaleNameIsCustom)
-    {
-        scaleNameIsCustom = true;
-        repaint(getHeaderLayout().readoutRect);
-    }
+    refreshScaleNameFromMask();
 }
 
 void SDTuneAudioProcessorEditor::refreshScaleNameFromMask()
@@ -690,7 +695,10 @@ void SDTuneAudioProcessorEditor::parameterChanged(const juce::String& parameterI
 {
     paramsDirty.store(true, std::memory_order_release);
 
-    if (!isApplyingPreset.load(std::memory_order_acquire) && parameterID != "calib")
+    if (!isApplyingPreset.load(std::memory_order_acquire)
+        && parameterID != "calib"
+        && parameterID != "scale_lock"
+        && parameterID != "latency_mode")
     {
         // Poll-only preset-highlight reset: parameterChanged can run on
         // the audio thread, so it only raises a flag here. timerCallback
@@ -795,6 +803,8 @@ void SDTuneAudioProcessorEditor::updateVisualStates()
         setBypassState(*k, lastT1Muted);
     t1PresvButton.getProperties().set("moduleBypassed", lastT1Muted);
     t1PresvButton.repaint();
+    t1DiatonicButton.getProperties().set("moduleBypassed", lastT1Muted);
+    t1DiatonicButton.repaint();
 
     // Tone 2 dimming when muted (-60 dB) per Section 4.2
     setBypassState(t2LevelKnob, false);          // LVL itself is always active
@@ -802,6 +812,8 @@ void SDTuneAudioProcessorEditor::updateVisualStates()
         setBypassState(*k, lastT2Muted);
     t2PresvButton.getProperties().set("moduleBypassed", lastT2Muted);
     t2PresvButton.repaint();
+    t2DiatonicButton.getProperties().set("moduleBypassed", lastT2Muted);
+    t2DiatonicButton.repaint();
 
     // CHORD depends on MIDI: while MIDI is OFF, CHORD (and its connector
     // line in paint()) goes low-contrast. Display only; the tune_chord
@@ -848,6 +860,7 @@ void SDTuneAudioProcessorEditor::applyFixedPalette()
                      &t1LevelKnob, &t1PanKnob, &t1TransKnob, &t1FineKnob, &t1ShiftKnob,
                      &t2LevelKnob, &t2PanKnob, &t2TransKnob, &t2FineKnob, &t2ShiftKnob })
     {
+        k->label.setColour(juce::Label::textColourId, pal.textMain);
         k->slider.setColour(juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
         // Knob value boxes match the other four plug-ins: baseBg fill,
         // textMain text (textDisabled while the module is bypassed, set in
@@ -959,22 +972,23 @@ void SDTuneAudioProcessorEditor::timerCallback()
 
 void SDTuneAudioProcessorEditor::checkReviewModeEntry()
 {
+    const bool playing = audioProcessor.isHostPlaying();
+    const bool stoppedNow = prevHostPlayingForReview && !playing;
+    prevHostPlayingForReview = playing;
+
     if (visualizer.isReviewMode() || visualizer.isReviewAutoEntrySuppressed()
         || visualizer.getHistoryCount() <= sdtune::PitchVisualizer::kScopePoints)
         return;
 
-    // No automatic entry while the host transport is playing: a silent
-    // passage in the middle of a song must not freeze the display.
-    // Manual entry (scope drag) still works while playing. A missing
-    // playhead counts as playing on the processor side, so the auto
-    // entry is suppressed there too (the user can still enter manually).
-    if (audioProcessor.isHostPlaying())
-        return;
-
-    const uint32_t now = juce::Time::getMillisecondCounter();
-    if (now - visualizer.getLastPacketArrivalMs() >= 500
-        || now - visualizer.getLastVoicedPacketMs() >= 2000)
+    // Only auto-enter REVIEW right after transport stops so live
+    // monitoring while stopped does not freeze every 2 s of silence.
+    if (stoppedNow)
+    {
         visualizer.enterReviewMode();
+        return;
+    }
+    if (playing)
+        return;
 }
 
 void SDTuneAudioProcessorEditor::rebuildDeckDecorPath()
@@ -1175,7 +1189,12 @@ void SDTuneAudioProcessorEditor::paint(juce::Graphics& g)
         g.fillRect(bandRect);
         g.setColour(pal.textInverted);
         g.setFont(lookAndFeel.monoFont(10.5f));
-        g.drawFittedText("YIN + PSOLA // DUAL TONE",
+#ifdef JucePlugin_VersionString
+        const juce::String specTagText = "v" + juce::String(JucePlugin_VersionString) + " // YIN + PSOLA";
+#else
+        const juce::String specTagText = "v1.2.0 // YIN + PSOLA";
+#endif
+        g.drawFittedText(specTagText,
                          bandRect.reduced(3.0f * scaleX, 0.0f).toNearestInt(),
                          juce::Justification::centred, 1, 0.80f);
     }
@@ -1433,11 +1452,15 @@ void SDTuneAudioProcessorEditor::resized()
         auto row1 = juce::Rectangle<int>(colX[2], ctrlY + rowH, colW[2], rowH);
         placeKnob(t1FineKnob,  row1.removeFromLeft(cellW));
         placeKnob(t1ShiftKnob, row1.removeFromLeft(cellW));
+        auto btnCell = juce::Rectangle<int>(colX[2] + cellW * 2, ctrlY + rowH, cellW, rowH);
         const int btnW = juce::roundToInt(56.0f * scaleX);
-        const int btnH = juce::roundToInt(34.0f * scaleY);
-        t1PresvButton.setBounds(
-            juce::Rectangle<int>(colX[2] + cellW * 2, ctrlY + rowH, cellW, rowH)
-                .withSizeKeepingCentre(btnW, btnH));
+        const int btnH = juce::roundToInt(24.0f * scaleY);
+        const int btnGap = juce::roundToInt(4.0f * scaleY);
+        const int totalH = btnH * 2 + btnGap;
+        const int by0 = btnCell.getY() + (btnCell.getHeight() - totalH) / 2;
+        const int bx0 = btnCell.getX() + (btnCell.getWidth() - btnW) / 2;
+        t1PresvButton.setBounds(bx0, by0, btnW, btnH);
+        t1DiatonicButton.setBounds(bx0, by0 + btnH + btnGap, btnW, btnH);
     }
 
     // Column 4: TONE 2 (HARMONY)
@@ -1451,10 +1474,14 @@ void SDTuneAudioProcessorEditor::resized()
         auto row1 = juce::Rectangle<int>(colX[3], ctrlY + rowH, colW[3], rowH);
         placeKnob(t2FineKnob,  row1.removeFromLeft(cellW));
         placeKnob(t2ShiftKnob, row1.removeFromLeft(cellW));
+        auto btnCell = juce::Rectangle<int>(colX[3] + cellW * 2, ctrlY + rowH, cellW, rowH);
         const int btnW = juce::roundToInt(56.0f * scaleX);
-        const int btnH = juce::roundToInt(34.0f * scaleY);
-        t2PresvButton.setBounds(
-            juce::Rectangle<int>(colX[3] + cellW * 2, ctrlY + rowH, cellW, rowH)
-                .withSizeKeepingCentre(btnW, btnH));
+        const int btnH = juce::roundToInt(24.0f * scaleY);
+        const int btnGap = juce::roundToInt(4.0f * scaleY);
+        const int totalH = btnH * 2 + btnGap;
+        const int by0 = btnCell.getY() + (btnCell.getHeight() - totalH) / 2;
+        const int bx0 = btnCell.getX() + (btnCell.getWidth() - btnW) / 2;
+        t2PresvButton.setBounds(bx0, by0, btnW, btnH);
+        t2DiatonicButton.setBounds(bx0, by0 + btnH + btnGap, btnW, btnH);
     }
 }

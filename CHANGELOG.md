@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.2.0 (2027-01-01)
+
+機能面コードレビュー対応、ダイアトニックハーモニー / MIDI Pitch Bend 追加、UI 修正。
+
+- `TargetResolver.h`: ビブラート差分 `deltaVib` に `±0.65 st` の `tanh` ソフトクランプ、音程跳躍直後の `25 ms` フェードイン、追従距離ゲート（`0.75〜1.50 st`）を追加しオーバーシュートを抑制。`Humanize` ホールドリセットにヒステリシス（`0.65 st`）と最小滞在時間（`20 ms`）を追加。
+- `PsolaVoice.h`: `EpochTracker::findPeakInWindow()` に前回位置付近を優先する距離重み付けを追加。下方向シフトかつフォルマント非保持（`alphaFmt < 1.0 && Tout > T0`）時にグレイン半窓長 `H` を `min(Tout, T0 / alphaFmt)` まで拡張。
+- `PitchDetector.h`: RMS / HF / ZCR 計算窓を過去側 `16 ms` を含む非対称窓へ変更し、低遅延モード（`4 ms` / `8 ms`）での低音域解析窓を確保。無声音遷移に 3 ホップ（`6.0 ms`）のハングオーバーを追加。
+- ダイアトニックハーモニーモード `t1_diatonic` / `t2_diatonic`（`DIAT` トグル）を追加（計 40 パラメータ）。
+- `To MIDI` / `MIDI Chord` モードで MIDI Pitch Wheel（`±2.0 st`）に対応。
+- `latency_mode` を非オートメーション化（`withAutomatable(false)`）。`toggleAB()` で `updateHostDisplay(withProgramChanged)` を呼ぶよう改善。
+- UI 修正: ノブ名および `CALIB` 数値の白文字不具合を修正、黒鍵の Z オーダーを白鍵より前面に修正、Tone 1/2 ミュート時の `DIAT` 減光連動、自動 `REVIEW` 突入を再生停止エッジのみに変更、`scale_lock` / `latency_mode` をプリセットハイライト解除対象から除外、ヘッダー右端にバージョン番号を埋め込み（`v1.2.0 // YIN + PSOLA`）。
+- `README.md` / `README.en.md` を現行仕様へ同期。
+
 ## v1.1.3 (2026-12-30)
 
 品質向上・完成度アップ修正指示書（v1.1.2 → 次期バージョン向け）の全件修正。音質・ピッチ追従・実用性の改善。

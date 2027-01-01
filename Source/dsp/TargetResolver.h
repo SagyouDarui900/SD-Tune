@@ -64,6 +64,10 @@ public:
         // Hold timer saturates at 10 s of samples (see processSample);
         // past that the Humanize relaxation has converged (exp(-20)).
         holdCapSamples = static_cast<int>(std::round(sampleRate * 10.0));
+        // Vibrato-injection fade-in after target leaps (~25 ms).
+        vibFadeStep = 1.0 / std::max(1.0, sampleRate * 0.025);
+        // Minimum dwell time before a borderline target flip resets Humanize (~20 ms).
+        holdResetDwellSamples = std::max(1, static_cast<int>(std::round(sampleRate * 0.020)));
         reset();
     }
 
@@ -85,11 +89,47 @@ public:
         mGlidePrev = 69.0;
         prevMTargetForHold = 69.0f;
         samplesSinceTargetChange = 0;
+        pendingHoldResetSamples = 0;
+        vibGateEnv = 1.0;
         // Glide-coefficient cache and Humanize recurrence state restart
         // with the pitch state; the step itself is set by prepare().
         lastCachedNoteTrans = -1.0;
         cachedGlideAlpha = 0.0;
         humanizeExpState = 1.0;
+    }
+
+    /**
+     * Transpose a MIDI note by diatonic scale degrees within mask.
+     * If mask has no notes enabled (chromatic), shifts by raw semitones.
+     */
+    static float transposeDiatonic(float midiNote, int steps, const std::array<bool, 12>& mask) noexcept
+    {
+        if (steps == 0)
+            return midiNote;
+
+        int activeCount = 0;
+        for (bool on : mask)
+            if (on) ++activeCount;
+
+        if (activeCount == 0 || activeCount == 12)
+            return midiNote + static_cast<float>(steps);
+
+        const float snapped = snapToPitchClassMask(midiNote, mask);
+        const float fracOffset = midiNote - snapped;
+        int curNote = static_cast<int>(std::lround(snapped));
+        const int dir = (steps > 0) ? 1 : -1;
+        int remaining = std::abs(steps);
+        int safety = 0;
+
+        while (remaining > 0 && safety < 128)
+        {
+            curNote += dir;
+            const int pc = ((curNote % 12) + 12) % 12;
+            if (mask[static_cast<size_t>(pc)])
+                --remaining;
+            ++safety;
+        }
+        return static_cast<float>(curNote) + fracOffset;
     }
 
     static uint8_t resolveActiveMode(bool tuneScale, bool tuneMidi, bool tuneChord, bool hasMidiNote) noexcept
@@ -156,8 +196,9 @@ public:
                                       float tuneSpeedPct,
                                       float nuancePct,
                                       float amountPct,
-                                      float humanizePct,
-                                      float noteTransPct) noexcept
+                                      float humanizePct = 0.0f,
+                                      float noteTransPct = 0.0f,
+                                      float midiPitchBendSt = 0.0f) noexcept
     {
         if (shouldResetPitchState)
             hasValidPitchState = false;
@@ -183,18 +224,19 @@ public:
             || scaleMask != cachedScaleMask
             || midiChordMask != cachedMidiChordMask
             || hasMidiNote != cachedHasMidiNote
-            || latestMidiNote != cachedLatestMidiNote)
+            || latestMidiNote != cachedLatestMidiNote
+            || midiPitchBendSt != cachedMidiPitchBendSt)
         {
             mIn = hzToMidi(f0Hz, calibHz);
 
             mTarget = mIn;
             switch (activeMode)
             {
-                case 2: // To MIDI (Monophonic last-note absolute pitch)
-                    mTarget = static_cast<float>(latestMidiNote);
+                case 2: // To MIDI (Monophonic last-note absolute pitch + pitch bend)
+                    mTarget = static_cast<float>(latestMidiNote) + midiPitchBendSt;
                     break;
-                case 3: // To MIDI + MIDI Chord (Pitch-class snap)
-                    mTarget = snapToPitchClassMask(mIn, midiChordMask);
+                case 3: // To MIDI + MIDI Chord (Pitch-class snap + pitch bend)
+                    mTarget = snapToPitchClassMask(mIn, midiChordMask) + midiPitchBendSt;
                     break;
                 case 1: // To Scale
                     mTarget = snapToPitchClassMask(mIn, scaleMask);
@@ -211,6 +253,7 @@ public:
             cachedMidiChordMask = midiChordMask;
             cachedHasMidiNote = hasMidiNote;
             cachedLatestMidiNote = latestMidiNote;
+            cachedMidiPitchBendSt = midiPitchBendSt;
             cachedMIn = mIn;
             cachedMTarget = mTarget;
             targetCacheValid = true;
@@ -231,20 +274,33 @@ public:
             // the new target and the Humanize hold timer restarts.
             mGlidePrev = static_cast<double>(mTarget);
             samplesSinceTargetChange = 0;
+            pendingHoldResetSamples = 0;
+            vibGateEnv = 1.0;
             humanizeExpState = 1.0;
             prevMTargetForHold = mTarget;
         }
-        else if (activeMode != 0 && std::abs(mTarget - prevMTargetForHold) >= 0.5f)
+        else if (activeMode != 0 && std::abs(mTarget - prevMTargetForHold) >= 0.65f)
         {
-            // The snapped target moved to another note: restart the
-            // Humanize hold timer. The glide keeps its state so the
-            // transition from the previous note glides smoothly.
-            samplesSinceTargetChange = 0;
-            humanizeExpState = 1.0;
-            prevMTargetForHold = mTarget;
+            // Hysteresis + dwell guard so boundary wobble does not
+            // continuously reset the Humanize hold timer. Large leaps
+            // (>= 0.90 st) reset immediately.
+            const float diff = std::abs(mTarget - prevMTargetForHold);
+            if (diff >= 0.90f || ++pendingHoldResetSamples >= holdResetDwellSamples)
+            {
+                samplesSinceTargetChange = 0;
+                pendingHoldResetSamples = 0;
+                vibGateEnv = 0.0; // fade deltaVib back in after the note leap
+                humanizeExpState = 1.0;
+                prevMTargetForHold = mTarget;
+            }
+            else if (samplesSinceTargetChange < holdCapSamples)
+            {
+                ++samplesSinceTargetChange;
+            }
         }
         else
         {
+            pendingHoldResetSamples = 0;
             // Saturating increment: the hold timer only feeds the
             // Humanize relaxation, which has converged by 10 s
             // (exp(-20) ~= 2e-9). Without the cap the signed int
@@ -261,7 +317,10 @@ public:
         mCorePrev = mCore1;
         const double mCore2 = vibAlpha * mCorePrev2 + (1.0 - vibAlpha) * mCore1;
         mCorePrev2 = mCore2;
-        const double deltaVib = static_cast<double>(mIn) - mCore2;
+        const double rawDeltaVib = static_cast<double>(mIn) - mCore2;
+        // Soft-clamp vibrato residual to avoid large step-response overshoot (+/-0.65 st max).
+        constexpr double kMaxVibSt = 0.65;
+        const double clampedVib = kMaxVibSt * std::tanh(rawDeltaVib / kMaxVibSt);
 
         // 1b. Note Transition glide (P2): the TuneSpeed tracker below
         // follows mGlide instead of mTarget. At 0% the glide is a
@@ -318,6 +377,15 @@ public:
         // stops at the hold cap, where the value has converged.
         if (samplesSinceTargetChange < holdCapSamples)
             humanizeExpState *= humanizeExpStep;
+        // Advance post-leap vibrato fade-in envelope (~25 ms).
+        if (vibGateEnv < 1.0)
+            vibGateEnv = std::min(1.0, vibGateEnv + vibFadeStep);
+        // Attenuate deltaVib while far from the tracked target (leaps / portamento).
+        const double trackDist = std::abs(static_cast<double>(mIn) - mTrack);
+        const double distGate = (trackDist <= 0.75) ? 1.0
+                              : (trackDist >= 1.50) ? 0.0
+                              : (1.50 - trackDist) / 0.75;
+        const double deltaVib    = clampedVib * vibGateEnv * distGate;
         const double mSmoothed   = mTrack + (1.0 - nuanceRatio) * deltaVib;
         const double mCorrected  = static_cast<double>(mIn) + amountRatio * (1.0 - relax) * (mSmoothed - static_cast<double>(mIn));
 
@@ -361,6 +429,10 @@ private:
     double mGlidePrev = 69.0;
     float  prevMTargetForHold = 69.0f;
     int    samplesSinceTargetChange = 0;
+    int    pendingHoldResetSamples = 0;
+    int    holdResetDwellSamples = 960;
+    double vibGateEnv = 1.0;
+    double vibFadeStep = 1.0 / 1200.0;
 
     // M2: cached mIn / mTarget (pure functions of the inputs below).
     bool   targetCacheValid = false;
@@ -371,6 +443,7 @@ private:
     std::array<bool, 12> cachedMidiChordMask {};
     bool   cachedHasMidiNote = false;
     int    cachedLatestMidiNote = 0;
+    float  cachedMidiPitchBendSt = 0.0f;
     float  cachedMIn = 69.0f;
     float  cachedMTarget = 69.0f;
 

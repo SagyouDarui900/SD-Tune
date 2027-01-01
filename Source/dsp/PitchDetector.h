@@ -346,11 +346,16 @@ private:
     {
         const int64_t nRef = nWrite - static_cast<int64_t>(latencySamples);
 
-        // 1. Evaluate RMS, HF energy ratio, and ZCR over window centered near nRef
-        const int halfWin = std::min(latencySamples - 4,
+        // 1. Evaluate RMS, HF energy ratio, and ZCR over an asymmetric window
+        // that extends 16 ms into the past and up to min(latency-4, 8 ms) ahead.
+        // This preserves >= 1 full low-frequency cycle even in 4 ms / 8 ms modes
+        // without adding any latency.
+        const int winBack = std::min(static_cast<int>(kInputRingSize) / 4,
+                                     std::max(32, static_cast<int>(std::round(sampleRate * 0.016))));
+        const int winFwd  = std::min(latencySamples - 4,
                                      std::max(32, static_cast<int>(std::round(sampleRate * 0.008))));
-        const int64_t winStart = nRef - static_cast<int64_t>(halfWin);
-        const int64_t winEnd   = nRef + static_cast<int64_t>(halfWin);
+        const int64_t winStart = nRef - static_cast<int64_t>(winBack);
+        const int64_t winEnd   = nRef + static_cast<int64_t>(winFwd);
         const int winLen = static_cast<int>(winEnd - winStart);
 
         // Energy sums use float with four independent partial sums (same
@@ -450,13 +455,22 @@ private:
         const float earlyExitRmsDb = prevFrameVoiced ? (kVoicedRmsMinDb - 3.0f) : kVoicedRmsMinDb;
         if (rmsDb < earlyExitRmsDb || yinWriteCount < 2 * yinWindowLen)
         {
-            prevFrameVoiced = false;
-            // Fix 2026-12-30 (2-2): an unvoiced frame ends the voiced
-            // segment, so the median filter restarts on the next voiced
-            // attack instead of mixing pre-gap candidates into it.
-            f0MedianBuf = {};
-            f0MedianCount = 0;
-            f0MedianIndex = 0;
+            if (rmsDb < kVoicedRmsMinDb - 9.0f || yinWriteCount < 2 * yinWindowLen)
+            {
+                unvoicedHangoverCount = 0;
+                prevFrameVoiced = false;
+                f0MedianBuf = {};
+                f0MedianCount = 0;
+                f0MedianIndex = 0;
+            }
+            else if (prevFrameVoiced && ++unvoicedHangoverCount >= 3)
+            {
+                unvoicedHangoverCount = 0;
+                prevFrameVoiced = false;
+                f0MedianBuf = {};
+                f0MedianCount = 0;
+                f0MedianIndex = 0;
+            }
             lastResult.voiced     = false;
             lastResult.cmndf      = 1.0f;
             lastResult.rmsDb      = rmsDb;
@@ -596,17 +610,20 @@ private:
             // candidate. That is the intended one-frame step delay.
             prevF0Hz              = lastResult.f0Hz;
             prevFrameVoiced       = true;
+            unvoicedHangoverCount = 0;
         }
         else
         {
             // Hold lastResult.f0Hz on unvoiced frames to avoid pitch-bend spikes on consonant/vowel edges
             lastResult.confidence = 0.0f;
-            prevFrameVoiced       = false;
-            // Fix 2026-12-30 (2-2): see the early-silence exit above;
-            // the median filter restarts on the next voiced attack.
-            f0MedianBuf = {};
-            f0MedianCount = 0;
-            f0MedianIndex = 0;
+            if (!prevFrameVoiced || ++unvoicedHangoverCount >= 3)
+            {
+                unvoicedHangoverCount = 0;
+                prevFrameVoiced       = false;
+                f0MedianBuf = {};
+                f0MedianCount = 0;
+                f0MedianIndex = 0;
+            }
         }
 
         lastResult.voiced  = isVoiced;
@@ -621,6 +638,7 @@ private:
     int    latencySamples      = 768;
     int    decimationFactor    = 1;
     int    yinWindowLen        = 738;
+    int    unvoicedHangoverCount = 0;
     int    minLag              = 32;
     int    maxLag              = 738;
     int    hopSamples          = 96;

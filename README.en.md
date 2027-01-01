@@ -7,7 +7,7 @@ SD-Tune is a 64-bit VST3 plugin that detects the pitch of input audio and correc
 - **Format**: VST3 (64-bit)
 - **Operating system**: Windows 10 / Windows 11 (x64)
 - **Framework**: JUCE 8 (C++20)
-- **Version**: 1.1.3
+- **Version**: 1.2.0
 - **License**: MIT License (plugin source code). Distributing the VST3 binary linked against JUCE 8 is subject to the AGPLv3 conditions (see "License").
 
 ## Features
@@ -15,18 +15,18 @@ SD-Tune is a 64-bit VST3 plugin that detects the pitch of input audio and correc
 - **YIN pitch detection and voiced gate**
   - Automatic decimation by sample rate (`44.1 / 48 kHz`: 1, `88.2 / 96 kHz`: 2, `192 kHz`: 4), parabolic interpolation, and octave-continuity hysteresis (`±12 st ± 80 cent`).
   - Fixed `2.0 ms` analysis hops, independent of the host buffer size, over `65.0 Hz–1400.0 Hz` (C2–F6).
-  - RMS (`-58.0 dBFS` or above), CMNDF (`0.30` or below), energy ratio above 4 kHz (`0.55` or below), and ZCR (`0.35` or below) identify unvoiced segments and sibilance. In unvoiced segments, the target pitch is held and Tone 1 crossfades to dry audio over `3.0 ms` while Tone 2 is muted.
+  - A Schmidt-trigger voicing gate using dual Enter/Stay thresholds — RMS (Enter `-58.0 dBFS` / Stay `-61.0 dBFS`), CMNDF (Enter `0.26` / Stay `0.35`), energy ratio above 4 kHz (Enter `0.50` / Stay `0.60`), and ZCR (Enter `0.33` / Stay `0.38`) — identifies unvoiced segments and sibilance. A 3-hop (`6.0 ms`) hangover reduces frame chatter, and an asymmetric RMS/HF/ZCR window keeps `16 ms` of past context in low-latency modes without adding latency. In unvoiced segments, the target pitch is held and Tone 1 crossfades to dry audio over `3.0 ms` while Tone 2 is muted.
 - **Target pitch selection and vibrato control**
   - Target pitch follows this priority order: `To MIDI` (monophonic, last-note priority) → `To MIDI + MIDI Chord` → `To Scale` (12-note switches / scale preset) → `Thru`.
   - When unvoiced audio continues for `50 ms`, the IIR state and EPOCH tracking are reset together.
-  - Vibrato separation with a `6.0 Hz` first-order low-pass filter (`Nuance`), IIR portamento (`Tune Speed`, `0–150 ms`), and overall correction amount (`Amount`).
+  - Vibrato separation with a `3.5 Hz` 2-stage cascaded low-pass filter (`Nuance`, with `±0.65 st` soft clamping and leap attenuation), IIR portamento (`Tune Speed`, `0–150 ms`), and overall correction amount (`Amount`). `To MIDI` mode also responds to MIDI Pitch Bend (`±2.0 st`).
   - `Humanize` gradually relaxes the correction back toward the raw input pitch while the same target note is sustained (time constant `0.5 s`). `Note Transition` glides the target pitch over `0–200 ms` when the note changes. At `0 %` both behave as before the change (available from the HUMANIZE / NOTE TRANS knobs in the lower control deck and through host automation).
   - There are `23` scale presets (14 scales including the church modes, Blues, and Harmonic Major, 7 chords, and 2 utilities). While `LOCK` is on (default), applying a factory preset keeps the current key/scale (the 12-note switches). While it is off, the preset overwrites the mask with chromatic.
 - **Dual peak-sync TD-PSOLA engine**
   - EPOCH tracking runs at the native rate before decimation, which limits time-quantization jitter at high sample rates.
   - Tone 1 and Tone 2 share the corrected pitch trajectory, each with independent Transpose, Fine, Formant Shift, Formant Preserve (`Presv`), Level, and equal-power Pan (4-point cubic Catmull-Rom interpolation and normalized OLA).
 - **Latency compensation (PDC) and output protection**
-  - By default, `16.0 ms` lookahead PDC (`706 / 768 / 1411 / 1536 / 3072` samples) is reported to the host, keeping Tone 1, Tone 2, and Bypass in phase and time sync. The `LAT` button in the second header row switches to the `8.0 ms` / `4.0 ms` low-latency modes. Switching re-initialises the DSP and the host re-compensates to the new delay. In low-latency modes the PSOLA safe-read width and the EPOCH search range narrow, so sound quality may degrade on low notes (below about `255 Hz`), especially at `4.0 ms`. The YIN analysis window length does not change with the latency mode. In the `4.0 ms` mode (192 samples of delay at 48 kHz), one side of the safe-read width is `192 - 4 = 188` samples, and below `48000 / 188 ≈ 255.3 Hz` the EPOCH search window collapses to a single point (`maxWindowSpan = latencySamples - 4 - T0` is clamped to 0), degrading PSOLA synthesis for low notes.
+  - By default, `16.0 ms` lookahead PDC (`706 / 768 / 1411 / 1536 / 3072` samples) is reported to the host, keeping Tone 1, Tone 2, and Bypass in phase and time sync. The `LAT` button in the second header row switches to the `8.0 ms` / `4.0 ms` low-latency modes (non-automatable). Switching re-initialises the DSP and the host re-compensates to the new delay. In low-latency modes the PSOLA safe-read width and the EPOCH search range narrow, so sound quality may degrade below about `126 Hz` (`8.0 ms`) or `255 Hz` (`4.0 ms`).
   - During host bypass, `processBlockBypassed()` delays the input by the current delay amount and outputs it, so the delay amount is kept. Pitch detection, PSOLA, and the limiter do not run during bypass.
   - `Calib` is smoothed over `5.0 ms` and Tone 1 / Tone 2 `Trans` over `3.0 ms`, so abrupt automation or preset changes are less likely to click. While smoothing, the pitch glides from the old value to the new one over a few milliseconds (a short ramp, not a true crossfade).
   - Zero-latency two-stage safety limiter at the output (`-0.3 dBFS` soft-knee IIR and `0.0 dBFS` hard clamp).
@@ -76,7 +76,7 @@ All parameters support DAW automation and project save.
 | Parameter ID | Display name | Range / choices | Initial value | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `tune_speed` | Tune Speed | `0.0 to 100.0 %` | `85.0 %` | Pitch correction tracking speed (portamento time `0–150 ms`) |
-| `nuance` | Nuance | `0.0 to 100.0 %` | `80.0 %` | Amount of vibrato suppression, from the vibrato component extracted with a 6.0 Hz LPF |
+| `nuance` | Nuance | `0.0 to 100.0 %` | `80.0 %` | Amount of vibrato suppression from the residual extracted by a 3.5 Hz 2-stage cascaded LPF (with soft clamp and leap gating) |
 | `amount` | Amount | `0.0 to 100.0 %` | `100.0 %` | Ratio of the correction target applied to the detected pitch |
 | `calib` | Calib | `430.0 to 450.0 Hz` | `440.0 Hz` | Frequency of reference note A4 |
 | `tune_scale` | To Scale | `Off` / `On` | `On` | Enables snapping to the 12-note scale setting |
@@ -98,6 +98,8 @@ All parameters support DAW automation and project save.
 | `t2_fine` | Tone 2 Fine | `-100.0 to +100.0 cent` | `0.0 cent` | Tone 2 fine adjustment in cents |
 | `t2_shift` | Tone 2 Shift | `-12.0 to +12.0 st` | `0.0 st` | Tone 2 formant shift amount |
 | `t2_presv` | Tone 2 Presv | `Off` / `On` | `On` | Enables Tone 2 formant preserve |
+| `t1_diatonic` | Tone 1 Diatonic | `Off` / `On` | `Off` | Applies Tone 1 `Trans` as diatonic scale degrees within the active scale mask |
+| `t2_diatonic` | Tone 2 Diatonic | `Off` / `On` | `Off` | Applies Tone 2 `Trans` as diatonic scale degrees within the active scale mask |
 | `scale_lock` | Scale Lock | `Off` / `On` | `On` | Keeps the current key/scale (the 12-note switches) when a factory preset is applied. While off, the preset overwrites them with chromatic |
 | `humanize` | Humanize | `0.0 to 100.0 %` | `0.0 %` | Gradually relaxes the correction back toward the raw input pitch while the same target note is sustained (time constant `0.5 s`). At `0 %` it behaves as before. Operated from the HUMANIZE knob in the lower control deck |
 | `note_trans` | Note Transition | `0.0 to 100.0 %` | `0.0 %` | Glides the target pitch over `0–200 ms` when the note changes. At `0 %` it behaves as before. Operated from the NOTE TRANS knob in the lower control deck |
@@ -109,9 +111,9 @@ All parameters support DAW automation and project save.
 | :---: | :--- | :--- |
 | 1 | `INIT` | Standard chromatic correction (`Speed 85%`, `Nuance 80%`, `Amount 100%`) |
 | 2 | `KEROVEE HARD` | Stepped pitch correction with tracking speed and nuance suppression at maximum (`Speed 100%`, `Nuance 100%`) |
-| 3 | `NATURAL VOCAL` | Correction that keeps vibrato (`Speed 45%`, `Nuance 30%`, `Amount 85%`) |
-| 4 | `OCTAVE DOUBLE` | Tone 1 body with a Tone 2 `-12 st` formant-preserved octave layer (`-6.0 dB`) |
-| 5 | `3RD HARMONY` | Tone 1 (`Pan -20%`) with a Tone 2 `+4 st` major-third harmony (`Level -4.5 dB`, `Pan +20%`, `Shift +1.5 st`) |
+| 3 | `NATURAL VOCAL` | Correction that keeps vibrato (`Speed 45%`, `Nuance 30%`, `Amount 85%`, `Humanize 20%`, `Note Trans 15%`) |
+| 4 | `OCTAVE DOUBLE` | Tone 1 body with a Tone 2 `-12 st` formant-preserved octave layer (`-6.0 dB`, `Humanize 10%`, `Note Trans 10%`) |
+| 5 | `3RD HARMONY` | Tone 1 (`Pan -20%`) with a Tone 2 `+4 st` major-third harmony (`Level -4.5 dB`, `Pan +20%`, `Shift +1.5 st`, `Humanize 10%`, `Note Trans 10%`) |
 | 6 | `FORMANT SHIFT` | `+5 st` pitch shift with formant tracking (`Presv OFF`) for voice character change |
 
 ## Installation and Build
@@ -120,7 +122,7 @@ All parameters support DAW automation and project save.
 
 #### Installer (recommended)
 
-1. Download `SD-Tune-v1.1.3-win64-setup.exe` from the Releases page on GitHub and run it.
+1. Download `SD-Tune-v1.2.0-win64-setup.exe` from the Releases page on GitHub and run it.
 2. The installer places `SD-Tune.vst3` in the following directory.
    ```text
    C:\Program Files\Common Files\VST3\SD-Audio\SD-Tune.vst3
@@ -130,7 +132,7 @@ All parameters support DAW automation and project save.
 
 #### ZIP (manual placement)
 
-1. Download `SD-Tune-v1.1.3-win64-vst3.zip` from the Releases page on GitHub.
+1. Download `SD-Tune-v1.2.0-win64-vst3.zip` from the Releases page on GitHub.
 2. Extract the zip and place the `SD-Tune.vst3` folder in the following directory.
    ```text
    C:\Program Files\Common Files\VST3\SD-Tune.vst3

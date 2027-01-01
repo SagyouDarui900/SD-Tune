@@ -127,6 +127,7 @@ public:
         valueLabel.setEditable(true, false, false);
         valueLabel.setInterceptsMouseClicks(false, false);
         valueLabel.setJustificationType(juce::Justification::centredRight);
+        valueLabel.setColour(juce::Label::textColourId, lookAndFeel.getCurrentPalette().textMain);
         valueLabel.onTextChange = [this] { applyLabelText(); };
         addAndMakeVisible(valueLabel);
         refreshFromParameter();
@@ -419,15 +420,19 @@ private:
     LabeledKnob tuneSpeedKnob, nuanceKnob, amountKnob, humanizeKnob;
     LabeledKnob noteTransKnob, bypLevelKnob, bypPanKnob, masterVolKnob;
 
-    // Column 3: TONE 1 (MAIN) (5 knobs + 1 toggle)
+    // Column 3: TONE 1 (MAIN) (5 knobs + 2 toggles)
     LabeledKnob t1LevelKnob, t1PanKnob, t1TransKnob, t1FineKnob, t1ShiftKnob;
     juce::TextButton t1PresvButton { "PRESV" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> t1PresvAttachment;
+    juce::TextButton t1DiatonicButton { "DIAT" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> t1DiatonicAttachment;
 
-    // Column 4: TONE 2 (HARMONY) (5 knobs + 1 toggle)
+    // Column 4: TONE 2 (HARMONY) (5 knobs + 2 toggles)
     LabeledKnob t2LevelKnob, t2PanKnob, t2TransKnob, t2FineKnob, t2ShiftKnob;
     juce::TextButton t2PresvButton { "PRESV" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> t2PresvAttachment;
+    juce::TextButton t2DiatonicButton { "DIAT" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> t2DiatonicAttachment;
 
     // Cached Zone C deck bus-line decor (rebuilt in resized(), drawn in paint())
     juce::Path deckBusStrokePath;
@@ -438,6 +443,7 @@ private:
     bool  lastT1Muted = false;
     bool  lastT2Muted = true;
     bool  lastBypMuted = false;
+    bool  prevHostPlayingForReview = true;
 
     // Limiter indicator state (P2-b): lit while the safety limiter is
     // reducing (GR > 0.01 dB). Read from the processor's atomic in

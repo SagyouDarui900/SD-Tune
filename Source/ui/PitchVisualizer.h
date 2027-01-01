@@ -123,13 +123,19 @@ public:
         }
 
         bool receivedAny = false;
+        const uint32_t nowMs = juce::Time::getMillisecondCounter();
+        const float dtSec = (lastGlideMs == 0) ? (1.0f / 60.0f)
+            : juce::jlimit(0.001f, 0.25f, static_cast<float>(nowMs - lastGlideMs) * 0.001f);
+        lastGlideMs = nowMs;
+
         if (! reviewMode)
         {
-            // Smoothly glide piano view range toward active voice octave
+            // Frame-rate-independent exponential glide toward active voice octave (tau ~80 ms)
             const float viewDiff = targetViewCenterMidi - viewCenterMidi;
             if (std::abs(viewDiff) > 0.02f)
             {
-                viewCenterMidi += viewDiff * 0.18f;
+                const float alpha = 1.0f - std::exp(-dtSec / 0.08f);
+                viewCenterMidi += viewDiff * alpha;
                 receivedAny = true;
             }
             if (drainedAny)
@@ -932,6 +938,7 @@ private:
     bool reviewAutoEntrySuppressed = false;
     uint32_t lastPacketMs = 0;
     uint32_t lastVoicedPacketMs = 0;
+    uint32_t lastGlideMs = 0;
 
     // Scope drag state (review scroll: remainder in packets, not px)
     float dragLastX = 0.0f;

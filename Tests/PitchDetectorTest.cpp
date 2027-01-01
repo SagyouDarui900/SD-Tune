@@ -123,13 +123,15 @@ void checkMetricsMatchDoubleReference(double sr, double freqHz)
             const double centErr = std::abs(1200.0 * std::log2(static_cast<double>(res.f0Hz) / freqHz));
             CHECK(centErr <= 1.5);
 
-            // Replicate the analyzeFrame window in double precision.
+            // Replicate the asymmetric analyzeFrame window in double precision.
             const int latency = pd.getLatencySamples();
-            const int halfWin = std::min(latency - 4,
+            const int winBack = std::min(static_cast<int>(sdtune::PitchDetector::kInputRingSize) / 4,
+                                         std::max(32, static_cast<int>(std::round(sr * 0.016))));
+            const int winFwd  = std::min(latency - 4,
                                          std::max(32, static_cast<int>(std::round(sr * 0.008))));
             const int64_t nRef = static_cast<int64_t>(n) - latency;
-            const int64_t winStart = nRef - halfWin;
-            const int64_t winEnd = nRef + halfWin;
+            const int64_t winStart = nRef - winBack;
+            const int64_t winEnd = nRef + winFwd;
             CHECK(winStart >= 0);
             const int winLen = static_cast<int>(winEnd - winStart);
 

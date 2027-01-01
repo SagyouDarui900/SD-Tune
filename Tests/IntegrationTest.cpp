@@ -40,7 +40,7 @@ void test38ParamsAndDefaults()
     SDTuneAudioProcessor proc;
     auto& apvts = proc.getAPVTS();
 
-    const char* expectedIds[38] = {
+    const char* expectedIds[40] = {
         "tune_speed", "nuance", "amount", "calib",
         "tune_scale", "tune_midi", "tune_chord",
         "scale_c", "scale_cs", "scale_d", "scale_ds", "scale_e", "scale_f",
@@ -50,7 +50,9 @@ void test38ParamsAndDefaults()
         "t1_level", "t1_pan", "t1_trans", "t1_fine", "t1_shift", "t1_presv",
         "t2_level", "t2_pan", "t2_trans", "t2_fine", "t2_shift", "t2_presv",
         // Audit fix 2026-12-22 (P0/P1/P2)
-        "scale_lock", "humanize", "note_trans", "latency_mode"
+        "scale_lock", "humanize", "note_trans", "latency_mode",
+        // Diatonic harmony toggles
+        "t1_diatonic", "t2_diatonic"
     };
 
     for (const char* id : expectedIds)

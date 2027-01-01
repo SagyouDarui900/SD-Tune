@@ -139,12 +139,14 @@ SDTuneAudioProcessor::SDTuneAudioProcessor()
     humanizeParam    = apvts.getRawParameterValue("humanize");
     noteTransParam   = apvts.getRawParameterValue("note_trans");
     latencyModeParam = apvts.getRawParameterValue("latency_mode");
+    t1DiatonicParam  = apvts.getRawParameterValue("t1_diatonic");
+    t2DiatonicParam  = apvts.getRawParameterValue("t2_diatonic");
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout SDTuneAudioProcessor::createParameterLayout()
 {
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
-    params.reserve(38);
+    params.reserve(40);
 
     // 1..3 Correction curve
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
@@ -287,11 +289,18 @@ juce::AudioProcessorValueTreeState::ParameterLayout SDTuneAudioProcessor::create
         juce::AudioParameterFloatAttributes().withLabel("%")));
 
     // 38 Latency Mode (audit fix 2026-12-22, P2): 16 ms (default),
-    // 8 ms, 4 ms. Switching re-initialises the DSP (brief dropout)
-    // and the host re-compensates to the new delay.
+    // 8 ms, 4 ms. Marked non-automatable so host automation cannot
+    // trigger a mid-playback DSP re-init and PDC shift.
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID("latency_mode", 1), "Latency Mode",
-        juce::StringArray { "16 ms", "8 ms", "4 ms" }, 0));
+        juce::StringArray { "16 ms", "8 ms", "4 ms" }, 0,
+        juce::AudioParameterChoiceAttributes().withAutomatable(false)));
+
+    // 39..40 Diatonic harmony mode toggles (false = semitone, true = scale degree)
+    params.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID("t1_diatonic", 1), "Tone 1 Diatonic", false));
+    params.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID("t2_diatonic", 1), "Tone 2 Diatonic", false));
 
     return { params.begin(), params.end() };
 }
@@ -330,6 +339,7 @@ void SDTuneAudioProcessor::resetAllDsp(bool resetModules) noexcept
     // keep notes sounding after the reset).
     sustainPedalDown = false;
     sustainedNotes.fill(false);
+    midiPitchBendSt = 0.0f;
 
     pitchFifo.reset();
 }
@@ -514,6 +524,15 @@ void SDTuneAudioProcessor::handleMidiMessage(const juce::MidiMessage& msg) noexc
         // pedal and forgets the notes it was holding.
         sustainPedalDown = false;
         sustainedNotes.fill(false);
+        midiPitchBendSt = 0.0f;
+        return;
+    }
+
+    // MIDI Pitch Wheel (+/- 2.0 semitones standard range)
+    if (msg.isPitchWheel())
+    {
+        const int wheel = msg.getPitchWheelValue(); // 0..16383, center 8192
+        midiPitchBendSt = (static_cast<float>(wheel - 8192) / 8192.0f) * 2.0f;
         return;
     }
 
@@ -864,7 +883,8 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
             curNuance,
             curAmount,
             curHumanize,
-            curNoteTrans);
+            curNoteTrans,
+            midiPitchBendSt);
 
         // Push decimated PitchPacket every 4 YIN hops (4 * 2.0 ms = 8.0 ms)
         if (hopTriggered)
@@ -892,11 +912,20 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         const bool skipT2 = (curT2Gain <= 0.0f && !t2GainSmooth.isSmoothing());
         const bool allowNewGrains = pitchRes.voiced || (voicedBlend > 1.0e-4f);
 
+        const bool t1Diatonic = (t1DiatonicParam != nullptr) && (t1DiatonicParam->load() >= 0.5f);
+        const bool t2Diatonic = (t2DiatonicParam != nullptr) && (t2DiatonicParam->load() >= 0.5f);
+        const float t1TargetMidi = (t1Diatonic
+            ? sdtune::TargetResolver::transposeDiatonic(targetRes.mCorrected, static_cast<int>(std::lround(curT1Trans)), scaleMask)
+            : (targetRes.mCorrected + curT1Trans)) + curT1Fine * 0.01f;
+        const float t2TargetMidi = (t2Diatonic
+            ? sdtune::TargetResolver::transposeDiatonic(targetRes.mCorrected, static_cast<int>(std::lround(curT2Trans)), scaleMask)
+            : (targetRes.mCorrected + curT2Trans)) + curT2Fine * 0.01f;
+
         float t1SynthL = 0.0f, t1SynthR = 0.0f;
         tone1Voice.processSample(
             nRef, nWrite, bpfRing, inputRingL, inputRingR,
             pitchRes.f0Hz, pitchRes.voiced, shouldResetPitchState,
-            targetRes.mCorrected + curT1Trans + curT1Fine * 0.01f,
+            t1TargetMidi,
             curCalib, curT1Shift, t1Presv, skipT1, allowNewGrains,
             t1SynthL, t1SynthR);
 
@@ -904,7 +933,7 @@ void SDTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         tone2Voice.processSample(
             nRef, nWrite, bpfRing, inputRingL, inputRingR,
             pitchRes.f0Hz, pitchRes.voiced, shouldResetPitchState,
-            targetRes.mCorrected + curT2Trans + curT2Fine * 0.01f,
+            t2TargetMidi,
             curCalib, curT2Shift, t2Presv, skipT2, allowNewGrains,
             t2SynthL, t2SynthR);
 
@@ -1300,6 +1329,7 @@ void SDTuneAudioProcessor::toggleAB()
     apvts.replaceState(next);
     currentProgramAtomic.store(otherProgram, std::memory_order_relaxed);
     slotBActive = !slotBActive;
+    updateHostDisplay(juce::AudioProcessor::ChangeDetails().withProgramChanged(true));
 }
 
 void SDTuneAudioProcessor::copyCurrentToOtherAB()

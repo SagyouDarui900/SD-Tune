@@ -109,7 +109,16 @@ jobs:
 
           Windows 64-bit VST3. Unzip and copy SD-Tune.vst3 to your VST3 folder, then rescan in your DAW.
 
-          Changes in v1.1.3 (quality & completeness fixes):
+          Changes in v1.2.0:
+          - Fixed vibrato separation overshoot in `TargetResolver` with `±0.65 st` `tanh` soft-clamping, a `25 ms` post-leap fade-in, and a tracking-distance gate (`0.75-1.50 st`). Added hysteresis (`0.65 st`) and dwell guard (`20 ms`) to the `Humanize` hold reset.
+          - Added distance weighting to `EpochTracker::findPeakInWindow()` and extended grain half-length `H` on downward shifts with formant preserve OFF (`alphaFmt < 1.0 && Tout > T0`) up to `min(Tout, T0 / alphaFmt)`.
+          - Switched `PitchDetector` RMS/HF/ZCR measurement to an asymmetric window keeping `16 ms` of past context in low-latency modes without adding latency, and added a 3-hop (`6.0 ms`) unvoiced hangover.
+          - Added diatonic harmony mode toggles `t1_diatonic` / `t2_diatonic` (`DIAT` buttons, 40 parameters total) and MIDI Pitch Wheel (`±2.0 st`) support in `To MIDI` / `MIDI Chord` modes.
+          - Marked `latency_mode` non-automatable and called `updateHostDisplay(withProgramChanged)` in `toggleAB()`.
+          - Fixed invisible white-on-white knob labels and `CALIB` value text, moved piano black keys above white keys in z-order, dimmed `DIAT` when muted, restricted automatic `REVIEW` entry to transport-stop edges, excluded `scale_lock` / `latency_mode` from clearing preset highlight, and embedded the version number in the header (`v1.2.0 // YIN + PSOLA`).
+          - Synced `README.md` and `README.en.md` with the current implementation.
+
+          Previous changes in v1.1.3 (quality & completeness fixes):
           - Grain-end hard clamp replaced with a soft taper in `synthesizeGrain()`, reducing buzz / metallic artifacts at grain edges for low vocals and large formant shifts, especially in 4 ms mode. Max slew is +0.6% vs v1.1.2 (0.0463361 vs 0.0460519); the kink metric is now the second difference (-40% vs v1.1.2). Output level drops by -1.23 dB under the T-1 test condition (4 ms / 110 Hz / +12 st formant). Listening check not yet done.
           - OLA normalization floor lowered from 1.0f to 0.45f, lifting the dips between grains on downward shifts (octave-down / low harmony) and reducing tremolo-like thinning. Output level rises (220 Hz -> -12 st: RMS -12.51 -> -9.89 dBFS, +2.62 dB). Listening check not yet done.
           - Vibrato separation in `TargetResolver` changed from a 1st-order 6.0 Hz LPF to a 2-stage cascade (fc ~3.5 Hz), making the `Nuance` knob contrast clearer. At `Nuance = 0%` the output vibrato amplitude is about 15% above the input (0.578 st at 5.5 Hz / +-50 cent). Listening check not yet done.

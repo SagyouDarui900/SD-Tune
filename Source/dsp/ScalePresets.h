@@ -31,7 +31,7 @@ inline constexpr std::array<const char*, 12> kScaleParamIds = {
     "scale_fs", "scale_g", "scale_gs", "scale_a", "scale_as", "scale_b"
 };
 
-inline constexpr std::array<const char*, 38> kAllParamIds = {
+inline constexpr std::array<const char*, 40> kAllParamIds = {
     "scale_c", "scale_cs", "scale_d", "scale_ds", "scale_e", "scale_f",
     "scale_fs", "scale_g", "scale_gs", "scale_a", "scale_as", "scale_b",
     "calib", "t1_level", "t2_level", "tune_scale", "tune_midi", "tune_chord",
@@ -40,7 +40,9 @@ inline constexpr std::array<const char*, 38> kAllParamIds = {
     "t2_pan", "t2_trans", "t2_fine", "t2_shift", "t2_presv",
     // Audit fix 2026-12-22 (P0/P1/P2): key/scale lock, Humanize,
     // Note Transition, latency mode.
-    "scale_lock", "humanize", "note_trans", "latency_mode"
+    "scale_lock", "humanize", "note_trans", "latency_mode",
+    // Diatonic harmony mode toggles (Tone 1 / Tone 2)
+    "t1_diatonic", "t2_diatonic"
 };
 
 inline constexpr ScalePresetDef kScalePresets[] = {

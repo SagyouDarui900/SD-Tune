@@ -244,6 +244,8 @@ private:
     std::atomic<float>* t2FineParam           = nullptr;
     std::atomic<float>* t2ShiftParam          = nullptr;
     std::atomic<float>* t2PresvParam          = nullptr;
+    std::atomic<float>* t1DiatonicParam       = nullptr;
+    std::atomic<float>* t2DiatonicParam       = nullptr;
 
     // 5.0 ms SmoothedValues for continuous parameters. Audit fix
     // 2026-12-22 (P2): calib joins this set (5.0 ms) and t1/t2_trans
@@ -330,6 +332,7 @@ private:
     // sustainedNotes; the note is released when the pedal is lifted.
     bool                     sustainPedalDown = false;
     std::array<bool, 128>    sustainedNotes {};
+    float                    midiPitchBendSt = 0.0f;
 
     // SPSC Lock-Free FIFO (decimated to every 4 YIN hops = 8.0 ms)
     sdtune::LockFreeFifo<sdtune::PitchPacket, 1024> pitchFifo;
